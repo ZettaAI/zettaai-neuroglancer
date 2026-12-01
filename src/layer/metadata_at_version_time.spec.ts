@@ -144,6 +144,56 @@ describe("metadata at the layer's time", () => {
     stop();
   });
 
+  test("a time after the page opened: loaded at that time without comparing", async () => {
+    // The data source may have been loaded before the metadata changed, and
+    // the current metadata says nothing about what was loaded.
+    const layer = new FakeLayer(CURRENT);
+    const stop = keepMetadataAtVersionTime(layer.asUserLayer());
+    const time = Math.ceil(performance.timeOrigin) + 1;
+    layer.versionTime.value = time;
+    await settle();
+    expect(layer.loads).toEqual([time]);
+    expect(layer.infoReads).toEqual([]);
+    stop();
+  });
+
+  test.each([
+    "precomputed://https://example.com/layer",
+    "gs://b/layer/|versioned:@2026-01-01T00:00:00Z/|neuroglancer-precomputed:",
+  ])("a time after the page opened does not load %s at it", async (url) => {
+    const layer = new FakeLayer(url);
+    const stop = keepMetadataAtVersionTime(layer.asUserLayer());
+    layer.versionTime.value = Math.ceil(performance.timeOrigin) + 1;
+    await settle();
+    expect(layer.loads).toEqual([]);
+    stop();
+  });
+
+  test("metadata that cannot be compared: loaded again at that time", async () => {
+    const layer = new FakeLayer(CURRENT);
+    layer.answer = Promise.reject(new Error("no permission"));
+    const stop = keepMetadataAtVersionTime(layer.asUserLayer());
+    layer.versionTime.value = SAME_INFO_TIME;
+    await settle();
+    expect(layer.loads).toEqual([SAME_INFO_TIME]);
+    stop();
+  });
+
+  test("a failed check for a time no longer chosen is dropped", async () => {
+    const layer = new FakeLayer(CURRENT);
+    let fail = (_error: Error) => {};
+    layer.answer = new Promise<void>((_resolve, reject) => {
+      fail = reject;
+    });
+    const stop = keepMetadataAtVersionTime(layer.asUserLayer());
+    layer.versionTime.value = OLD_INFO_TIME;
+    layer.versionTime.value = undefined;
+    fail(new Error("no permission"));
+    await settle();
+    expect(layer.loads).toEqual([]);
+    stop();
+  });
+
   test("sources a time cannot be chosen for are never checked", async () => {
     const layer = new FakeLayer("precomputed://https://example.com/layer");
     const stop = keepMetadataAtVersionTime(layer.asUserLayer());

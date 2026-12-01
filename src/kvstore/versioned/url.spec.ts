@@ -206,11 +206,19 @@ describe("dataSourceUrlAtVersionTime", () => {
   test.for([
     [
       "precomputed://gs://b/layer",
-      "gs://b/layer/|versioned:@2026-11-10T12:00:00Z/|neuroglancer-precomputed:",
+      "gs://b/|versioned:@2026-11-10T12:00:00Z/layer/|neuroglancer-precomputed:",
     ],
     [
       "s3://b/layer/|neuroglancer-precomputed:",
-      "s3://b/layer/|versioned:@2026-11-10T12:00:00Z/|neuroglancer-precomputed:",
+      "s3://b/|versioned:@2026-11-10T12:00:00Z/layer/|neuroglancer-precomputed:",
+    ],
+    [
+      "s3+http://localhost:9000/b/layer/|neuroglancer-precomputed:",
+      "s3+http://localhost:9000/b/layer/|versioned:@2026-11-10T12:00:00Z/|neuroglancer-precomputed:",
+    ],
+    [
+      "gs://b/layer/|versioned:@2026-01-01T00:00:00Z/|neuroglancer-precomputed:",
+      "gs://b/layer/|versioned:@2026-01-01T00:00:00Z/|neuroglancer-precomputed:",
     ],
     [
       "gs://b/layer/|versioned:|neuroglancer-precomputed:",

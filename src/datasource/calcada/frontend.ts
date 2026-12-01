@@ -213,6 +213,7 @@ import {
   segmentEndsNm,
 } from "#src/datasource/calcada/segment_skeleton_ends.js";
 import { firstShownOverGraph } from "#src/datasource/calcada/shown_graph_layer.js";
+import { buildSkeletonPath } from "#src/datasource/calcada/skeleton_path.js";
 import type { CutLineNm } from "#src/datasource/calcada/split_cuts_table.js";
 import {
   parseCutLinesNm,
@@ -478,6 +479,7 @@ import {
 } from "#src/util/json.js";
 import { KeyboardEventBinder } from "#src/util/keyboard_bindings.js";
 import { MouseEventBinder } from "#src/util/mouse_bindings.js";
+import { getObjectId } from "#src/util/object_id.js";
 import type { ProgressOptions } from "#src/util/progress_listener.js";
 import { ProgressSpan } from "#src/util/progress_listener.js";
 import { formatScaleWithUnitAsString } from "#src/util/si_units.js";
@@ -559,6 +561,15 @@ class CalcadaSkeletonSource extends WithParameters(
 ) {
   private readonly liveBranchId: WatchableValueInterface<number> | undefined;
 
+  // A source follows one live branch, so it is shared only by layers with the
+  // same one, not by every layer whose branch was the same when it loaded.
+  static encodeOptions(options: any) {
+    return {
+      ...super.encodeOptions(options),
+      liveBranchId: getObjectId(options.branchId),
+    };
+  }
+
   constructor(chunkManager: ChunkManager, options: any) {
     super(chunkManager, options);
     this.liveBranchId = options.branchId;
@@ -592,6 +603,15 @@ class CalcadaMeshSource extends WithParameters(
   // datasource, and manifest requests must follow it or they resolve against
   // main and return empty piece lists for branch-only roots.
   private readonly liveBranchId: WatchableValueInterface<number> | undefined;
+
+  // A source follows one live branch, so it is shared only by layers with the
+  // same one, not by every layer whose branch was the same when it loaded.
+  static encodeOptions(options: any) {
+    return {
+      ...super.encodeOptions(options),
+      liveBranchId: getObjectId(options.branchId),
+    };
+  }
 
   constructor(chunkManager: ChunkManager, options: any) {
     super(chunkManager, options);
@@ -1074,6 +1094,18 @@ function getShardedMeshSource(
   } as never);
 }
 
+function getSkeletonSource(
+  sharedKvStoreContext: SharedKvStoreContext,
+  parameters: CalcadaSkeletonSourceParameters,
+  branchId: WatchableValueInterface<number>,
+) {
+  // Cast for branchId, as in getShardedMeshSource.
+  return sharedKvStoreContext.chunkManager.getChunkSource(
+    CalcadaSkeletonSource,
+    { sharedKvStoreContext, parameters, branchId } as never,
+  );
+}
+
 async function getMeshSource(
   sharedKvStoreContext: SharedKvStoreContext,
   url: string,
@@ -1260,16 +1292,21 @@ async function getVolumeDataSource(
   }
   if (info.skeletons !== undefined) {
     // Served as one stitched skeleton per segment, in nm.
-    const skeletonSource = sharedKvStoreContext.chunkManager.getChunkSource(
-      CalcadaSkeletonSource,
-      {
+    const parameters: CalcadaSkeletonSourceParameters = {
+      url: info.app!.meshingUrl,
+      branchId: state.branchId.value,
+    };
+    const skeletonSource = getSkeletonSource(
+      sharedKvStoreContext,
+      parameters,
+      state.branchId,
+    );
+    registerSiblingAtGraphTime(skeletonSource, (timestampMs) =>
+      getSkeletonSource(
         sharedKvStoreContext,
-        parameters: {
-          url: info.app!.meshingUrl,
-          branchId: state.branchId.value,
-        },
-        branchId: state.branchId,
-      } as never,
+        { ...parameters, timestampMs },
+        state.branchId,
+      ),
     );
     subsources.push({
       id: "skeletons",
@@ -8997,9 +9034,8 @@ export class CalcadaGraphSource extends SegmentationGraphSource {
    */
   async fetchSegmentSkeleton(rootId: bigint): Promise<SegmentSkeleton> {
     const { fetchOkImpl, baseUrl } = this.meshingHttpSource;
-    const branchId = this.branchId.value;
-    const query = branchId > 0 ? `?branch_id=${branchId}` : "";
-    const response = await fetchOkImpl(`${baseUrl}/skeleton/${rootId}${query}`);
+    const path = buildSkeletonPath(rootId, this.branchId.value);
+    const response = await fetchOkImpl(baseUrl + path);
     return decodeSegmentSkeleton(await response.arrayBuffer());
   }
 

@@ -25,8 +25,9 @@
  */
 
 import {
+  canChooseVersionTime,
   formatVersionTime,
-  VERSIONED_SCHEME,
+  hasVersionTimeInUrl,
 } from "#src/kvstore/versioned/url.js";
 import { VERSION_TIME_JSON_KEY } from "#src/layer/layer_version_time.js";
 import {
@@ -74,9 +75,23 @@ function everySourceUrl(
   });
 }
 
-/** Whether a typed url already reads a bucket at a chosen time. */
-function hasVersionTimeInUrl(url: string): boolean {
-  return url.includes(`|${VERSIONED_SCHEME}:@`);
+/** Whether nothing the layer reads can change: saved in it, or read at a time. */
+function isFixedByUrls(layerJson: Record<string, unknown>): boolean {
+  return everySourceUrl(
+    layerJson,
+    (url) => url.startsWith("local://") || hasVersionTimeInUrl(url),
+  );
+}
+
+/** Whether the layer's own version time applies to everything it reads. */
+function isFixedByVersionTime(layerJson: Record<string, unknown>): boolean {
+  return (
+    layerJson[VERSION_TIME_JSON_KEY] !== undefined &&
+    everySourceUrl(
+      layerJson,
+      (url) => url.startsWith("local://") || canChooseVersionTime(url),
+    )
+  );
 }
 
 /**
@@ -95,7 +110,7 @@ export function liveLayerNames(
     const { name } = layerJson;
     const hasTime =
       layerJson[TIMESTAMP_JSON_KEY] !== undefined ||
-      layerJson[VERSION_TIME_JSON_KEY] !== undefined;
+      isFixedByVersionTime(layerJson);
     const group = layerJson[LINKED_SEGMENTATION_GROUP_JSON_KEY];
     const hasGroupTime =
       typeof group === "string" &&
@@ -106,10 +121,7 @@ export function liveLayerNames(
       hasTime ||
       hasGroupTime ||
       frozenLayerNames.includes(name) ||
-      everySourceUrl(
-        layerJson,
-        (url) => url.startsWith("local://") || hasVersionTimeInUrl(url),
-      )
+      isFixedByUrls(layerJson)
     ) {
       return [];
     }
@@ -130,8 +142,8 @@ export function withoutEditSession(
 
 /**
  * Copy of `state` (viewer state JSON) with each of `layers` frozen at `time`.
- * A layer already shown at a chosen time keeps that time: the link shows what
- * the user saw. `state` itself is left unchanged.
+ * A layer already shown at a chosen time keeps that time, also one in its
+ * urls: the link shows what the user saw. `state` itself is left unchanged.
  *
  * Returns the frozen state and the names of the layers it froze or kept at
  * their chosen time.
@@ -153,6 +165,7 @@ export function freezeLayersInState(
     frozenLayerNames.push(name as string);
     const key = timeJsonKey(kind);
     if (layerJson[key] !== undefined) return layerJson;
+    if (kind === "bucket" && isFixedByUrls(layerJson)) return layerJson;
     return { ...layerJson, [key]: timeJsonValue(kind, time) };
   });
   return { state: { ...state, layers: frozenLayerJsons }, frozenLayerNames };

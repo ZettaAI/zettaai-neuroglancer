@@ -17,7 +17,7 @@
 /**
  * Which of the viewer's layers a timestamped share link can freeze in time
  * (TM-485): graphene (PyChunkedGraph) and Calcada segmentations, and layers
- * read from a bucket whose file versions can be listed.
+ * read only from buckets whose file versions can be listed.
  */
 
 import type { LayerManager, UserLayer } from "#src/layer/index.js";
@@ -74,7 +74,7 @@ async function freezeKindOf(
 
 /**
  * The layers a timestamped link freezes. Bucket layers are checked in
- * parallel (one version listing of each layer's `info` file), until `limit`
+ * parallel (one version listing of each source's `info` file), until `limit`
  * aborts.
  */
 export async function findTimeFreezableLayers(

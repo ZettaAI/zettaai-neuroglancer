@@ -13,8 +13,9 @@
  * draws, and the manifest requests that source makes in the chunk worker.
  */
 
-import { beforeEach, expect, test } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 
+import { ChunkPriorityTier, ChunkState } from "#src/chunk_manager/base.js";
 import type { CalcadaMeshSource } from "#src/datasource/calcada/backend.js";
 import { MeshLayer } from "#src/mesh/frontend.js";
 import type { SharedDisjointUint64Sets } from "#src/shared_disjoint_sets.js";
@@ -150,4 +151,97 @@ test("a past manifest that arrives after a time change fills nothing", async () 
   worker.deliverToWorker();
   await late.answer();
   expect(workerLut("layer").has(PIECE)).toBe(false);
+});
+
+/** Has the worker's own queue download a manifest, as for a shown segment. */
+function queueManifest(name: string) {
+  const source = drawnSource(name);
+  worker.deliverToWorker();
+  const workerSource = worker.counterpart<CalcadaMeshSource>(source);
+  const { queueManager } = workerSource.chunkManager;
+  const chunk = workerSource.getChunk(ROOT) as any;
+  chunk.priorityTier = chunk.newPriorityTier = ChunkPriorityTier.VISIBLE;
+  queueManager.updateChunkState(chunk, ChunkState.QUEUED);
+  queueManager.scheduleUpdate();
+  return chunk;
+}
+
+function setBranch(name: string, branchId: number) {
+  const connection = layers().layer(name).graphConnection.value as any;
+  connection.graph.branchId.value = branchId;
+  worker.deliverToWorker();
+}
+
+test("a past manifest read on one branch is read again on another", async () => {
+  await layers().open([meshed("layer", T1)]);
+  const chunk = queueManifest("layer");
+  (await manifests.next()).answer({ fragments: [] });
+  await vi.waitFor(() => {
+    expect(chunk.state).toBeLessThan(ChunkState.DOWNLOADING);
+  });
+
+  setBranch("layer", 7);
+  const { searchParams } = (await manifests.next()).url;
+  expect(searchParams.get("branch_id")).toBe("7");
+  expect(searchParams.get("timestamp")).toBe(String(T1 / 1000));
+});
+
+test("a past manifest still loading when the branch changes is dropped", async () => {
+  await layers().open([meshed("layer", T1)]);
+  const chunk = queueManifest("layer");
+  const onMain = await manifests.next();
+
+  setBranch("layer", 7);
+  await manifests.next();
+  onMain.answer({ fragments: [`${PIECE}:0`] });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(chunk.state).toBe(ChunkState.DOWNLOADING);
+  // Unset until a manifest fills it.
+  expect(chunk.fragmentIds).toBeUndefined();
+});
+
+async function layerBranch(name: string) {
+  const source = drawnSource(name);
+  worker.deliverToWorker();
+  const workerSource = worker.counterpart<CalcadaMeshSource>(source);
+  void workerSource.download(
+    workerSource.getChunk(ROOT) as any,
+    new AbortController().signal,
+  );
+  return (await manifests.next()).url.searchParams.get("branch_id");
+}
+
+test("layers with their own graph state each follow their own branch", async () => {
+  const withState = (name: string, state: object) => ({
+    name,
+    timestamp: T1,
+    source: {
+      url: calcadaUrl("meshed"),
+      state,
+    },
+  });
+  await layers().open([
+    withState("first", {}),
+    withState("second", { findPath: {} }),
+  ]);
+  setBranch("second", 7);
+  expect(await layerBranch("second")).toBe("7");
+  expect(await layerBranch("first")).toBeNull();
+});
+
+test("a retry from the previous branch does not start a second download", async () => {
+  await layers().open([meshed("layer", T1)]);
+  const chunk = queueManifest("layer");
+  (await manifests.next()).fail();
+  await vi.waitFor(() => {
+    expect(chunk.state).toBeLessThan(ChunkState.DOWNLOADING);
+  });
+
+  setBranch("layer", 7);
+  const { searchParams } = (await manifests.next()).url;
+  expect(searchParams.get("branch_id")).toBe("7");
+  // Longer than the wait before the first retry.
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  expect(manifests.received).toHaveLength(2);
+  expect(chunk.state).toBe(ChunkState.DOWNLOADING);
 });

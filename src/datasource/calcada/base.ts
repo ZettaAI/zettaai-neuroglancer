@@ -134,6 +134,9 @@ export class SkeletonSourceParameters {
   // The meshing URL; segment skeletons are served below it at /skeleton/{id}.
   url: string;
   branchId: number;
+  // Graph time (epoch milliseconds) the skeletons are read at; unset = latest.
+  // A parameter, so each time has its own source and its own chunks.
+  timestampMs?: number;
 
   static RPC_ID = "calcada/SkeletonSource";
 }

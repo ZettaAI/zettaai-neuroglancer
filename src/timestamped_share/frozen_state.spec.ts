@@ -105,6 +105,24 @@ describe("freezeLayersInState", () => {
     expect(frozenLayerNames).toEqual(["calcada", "img"]);
   });
 
+  it("keeps the times in a layer's urls, and adds none", () => {
+    const pinned = "gs://b/v/|versioned:@2026-01-01T00:00:00Z/|precomputed:";
+    const layers = [
+      { name: "pinned", source: pinned },
+      {
+        name: "with annotations",
+        source: [{ url: pinned }, "local://annotations"],
+      },
+    ];
+    const { state, frozenLayerNames } = freezeLayersInState(
+      { layers },
+      layers.map(({ name }) => ({ name, kind: "bucket" as const })),
+      NOW,
+    );
+    expect(state.layers).toEqual(layers);
+    expect(frozenLayerNames).toEqual(["pinned", "with annotations"]);
+  });
+
   it("leaves the viewer's own state untouched", () => {
     const input = viewerState();
     const before = JSON.stringify(input);
@@ -182,6 +200,31 @@ describe("what a timestamped link does not freeze", () => {
       ],
     };
     expect(liveLayerNames(state, [])).toEqual(["partly pinned", "current"]);
+  });
+
+  it("lists a layer with a version time if one of its sources cannot use it", () => {
+    const versionTime = "2026-11-10T12:00:00Z";
+    const bucket = "precomputed://gs://b/v";
+    const state = {
+      layers: [
+        { name: "bucket", source: bucket, versionTime },
+        { name: "and local", source: [bucket, "local://a"], versionTime },
+        {
+          name: "and server",
+          source: [bucket, { url: "precomputed://https://h/v" }],
+          versionTime,
+        },
+        {
+          name: "and other format",
+          source: [bucket, "gs://b/i.zarr/|zarr3:"],
+          versionTime,
+        },
+      ],
+    };
+    expect(liveLayerNames(state, [])).toEqual([
+      "and server",
+      "and other format",
+    ]);
   });
 
   it("warns about skeletons and graphene meshes, and names no live layers when there are none", () => {

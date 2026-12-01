@@ -60,6 +60,7 @@ import {
   nextManifestRetryDelayMs,
 } from "#src/datasource/calcada/manifest_retry.js";
 import { parseMultilodManifest } from "#src/datasource/calcada/multilod_mesh.js";
+import { buildSkeletonPath } from "#src/datasource/calcada/skeleton_path.js";
 import { decodeManifestChunk } from "#src/datasource/precomputed/backend.js";
 import type { ShardedKvStore } from "#src/datasource/precomputed/sharded.js";
 import { getShardedKvStoreIfApplicable } from "#src/datasource/precomputed/sharded.js";
@@ -99,6 +100,7 @@ import {
 } from "#src/sliceview/volume/backend.js";
 import { Uint64Set } from "#src/uint64_set.js";
 import { vec3Key } from "#src/util/geom.js";
+import type { RetryOptions } from "#src/util/http_request.js";
 import { HttpError } from "#src/util/http_request.js";
 import { parseUint64, verifyStringArray } from "#src/util/json.js";
 import { Signal } from "#src/util/signal.js";
@@ -379,6 +381,28 @@ export class CalcadaVolumeChunkSource extends WithParameters(
   }
 }
 
+/**
+ * Reads the chunks of a past source again when the branch changes: they are
+ * kept by root id alone, and a root can have other pieces on another branch.
+ */
+function rereadPastChunksOnBranchChange(
+  source: CalcadaSkeletonSource | CalcadaMeshSource,
+  branchId: SharedWatchableValue<number>,
+) {
+  if (source.parameters.timestampMs === undefined) return;
+  source.registerDisposer(
+    branchId.changed.add(() =>
+      source.chunkManager.queueManager.invalidateSourceCache(source),
+    ),
+  );
+}
+
+/**
+ * A past skeleton the server cannot give yet is asked for this many times,
+ * then nothing is shown. Live skeletons keep the default, longer retries.
+ */
+const PAST_SKELETON_RETRY_OPTIONS: RetryOptions = { maxAttempts: 5 };
+
 @registerSharedObject()
 export class CalcadaSkeletonSource extends WithParameters(
   WithSharedKvStoreContextCounterpart(SkeletonSource),
@@ -395,23 +419,26 @@ export class CalcadaSkeletonSource extends WithParameters(
   constructor(rpc: RPC, options: any) {
     super(rpc, options);
     if (options.branchId !== undefined) {
-      this.branchId = rpc.get(options.branchId);
+      const branchId: SharedWatchableValue<number> = rpc.get(options.branchId);
+      this.branchId = branchId;
+      rereadPastChunksOnBranchChange(this, branchId);
     }
   }
 
   async download(chunk: SkeletonChunk, signal: AbortSignal) {
     const { fetchOkImpl, baseUrl } = this.httpSource;
+    const { timestampMs } = this.parameters;
     const branchId = this.branchId?.value ?? this.parameters.branchId;
-    const query = branchId > 0 ? `?branch_id=${branchId}` : "";
     const response = await fetchOkImpl(
-      `${baseUrl}/skeleton/${chunk.objectId}${query}`,
-      { signal },
+      baseUrl + buildSkeletonPath(chunk.objectId, branchId, timestampMs),
+      timestampMs === undefined
+        ? { signal }
+        : { signal, retryOptions: PAST_SKELETON_RETRY_OPTIONS },
     );
-    decodeSkeletonChunk(
-      chunk,
-      await response.arrayBuffer(),
-      CALCADA_SKELETON_VERTEX_ATTRIBUTES,
-    );
+    const skeleton = await response.arrayBuffer();
+    // A cancelled download must not fill a chunk that is being read again.
+    signal.throwIfAborted();
+    decodeSkeletonChunk(chunk, skeleton, CALCADA_SKELETON_VERTEX_ATTRIBUTES);
   }
 }
 
@@ -502,8 +529,22 @@ export class CalcadaMeshSource extends WithParameters(
     this.sourceQueueLevel = 1;
     this.fragmentSource.sourceQueueLevel = 1;
     if (options.branchId !== undefined) {
-      this.branchId = rpc.get(options.branchId);
+      const branchId: SharedWatchableValue<number> = rpc.get(options.branchId);
+      this.branchId = branchId;
+      if (this.parameters.timestampMs !== undefined) {
+        // First: a retry from the previous branch would start a second
+        // download of a chunk that is already being read again.
+        this.registerDisposer(
+          branchId.changed.add(() => this.cancelManifestRetries()),
+        );
+      }
+      rereadPastChunksOnBranchChange(this, branchId);
     }
+  }
+
+  private cancelManifestRetries() {
+    for (const timer of this.retryTimers) clearTimeout(timer);
+    this.retryTimers.clear();
   }
 
   addNewSegment(segment: bigint) {
@@ -576,8 +617,7 @@ export class CalcadaMeshSource extends WithParameters(
   }
 
   disposed() {
-    for (const timer of this.retryTimers) clearTimeout(timer);
-    this.retryTimers.clear();
+    this.cancelManifestRetries();
     super.disposed();
   }
 
@@ -625,6 +665,8 @@ export class CalcadaMeshSource extends WithParameters(
       this.manifestAttempts.delete(chunk);
       throw error;
     }
+    // A cancelled download must not fill a chunk that is being read again.
+    if (parameters.timestampMs !== undefined) signal.throwIfAborted();
     this.manifestAttempts.delete(chunk);
     // Stash calcada's per-piece byte-ranges (if any) so downloadFragment can
     // read each piece in one direct-from-bucket range request.

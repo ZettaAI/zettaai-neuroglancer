@@ -18,6 +18,7 @@ import type { UrlWithParsedScheme } from "#src/kvstore/url.js";
 import {
   encodePathForUrl,
   ensureNoQueryOrFragmentParameters,
+  kvstoreEnsureDirectoryPipelineUrl,
 } from "#src/kvstore/url.js";
 
 export const VERSIONED_SCHEME = "versioned";
@@ -92,6 +93,11 @@ export function isVersionedUrl(url: string): boolean {
   return VERSIONED_URL_PART_PATTERN.test(url);
 }
 
+/** Whether a pipeline URL already says which time to read a bucket at. */
+export function hasVersionTimeInUrl(url: string): boolean {
+  return url.match(VERSIONED_URL_PART_PATTERN)?.[1] !== undefined;
+}
+
 /**
  * Rewrites the time of the `versioned:` part of a pipeline URL. `undefined`
  * returns to current data. URLs without a `versioned:` part are returned as is.
@@ -120,33 +126,38 @@ export function getVersionedKvStoreUrl(url: string): string | undefined {
 
 // Buckets whose object versions the `versioned:` adapter can list and read.
 const BUCKET_URL_PATTERN = /^(?:gs|gs\+[a-z0-9+.-]+|s3|s3\+https?):\/\/[^|]+$/;
-const PRECOMPUTED_LEGACY_PREFIX = "precomputed://";
-const PRECOMPUTED_PIPELINE_SUFFIX = "|neuroglancer-precomputed:";
+// `#type=mesh` and the like say what kind of precomputed data it is.
+const LEGACY_PRECOMPUTED_PATTERN = /^precomputed:\/\/([^#]*)(#.*)?$/;
+const PRECOMPUTED_PATTERN = /^(.*)\|neuroglancer-precomputed:(#.*)?$/;
+// A whole gs:// or s3:// bucket, and the rest. With a server in the URL, the
+// bucket cannot be told from it.
+const BUCKET_ROOT_PATTERN = /^((?:gs|s3):\/\/[^/]+\/)(.*)$/;
 
 function withTrailingSlash(url: string): string {
   return url.endsWith("/") ? url : url + "/";
 }
 
+interface PlainPrecomputed {
+  /** Bucket directory, e.g. `gs://b/layer/`. */
+  directoryUrl: string;
+  /** e.g. `#type=mesh`, or empty. */
+  fragment: string;
+}
+
 /**
- * Bucket directory of a precomputed data source read without the `versioned:`
- * adapter: `gs://b/layer/` from `precomputed://gs://b/layer` or
+ * A precomputed data source in a bucket, read without the `versioned:`
+ * adapter: `precomputed://gs://b/layer` or
  * `gs://b/layer/|neuroglancer-precomputed:`. `undefined` for anything else
  * (other formats, http(s), local, graphene, …).
  */
-function plainPrecomputedBucketUrl(url: string): string | undefined {
-  let bucketUrl: string | undefined;
-  if (url.startsWith(PRECOMPUTED_LEGACY_PREFIX)) {
-    bucketUrl = url.substring(PRECOMPUTED_LEGACY_PREFIX.length);
-  } else if (url.endsWith(PRECOMPUTED_PIPELINE_SUFFIX)) {
-    bucketUrl = url.substring(
-      0,
-      url.length - PRECOMPUTED_PIPELINE_SUFFIX.length,
-    );
-  }
-  if (bucketUrl === undefined || !BUCKET_URL_PATTERN.test(bucketUrl)) {
-    return undefined;
-  }
-  return withTrailingSlash(bucketUrl);
+function plainPrecomputed(url: string): PlainPrecomputed | undefined {
+  const match =
+    url.match(LEGACY_PRECOMPUTED_PATTERN) ?? url.match(PRECOMPUTED_PATTERN);
+  if (match === null || !BUCKET_URL_PATTERN.test(match[1])) return undefined;
+  return {
+    directoryUrl: withTrailingSlash(match[1]),
+    fragment: match[2] ?? "",
+  };
 }
 
 /**
@@ -155,7 +166,7 @@ function plainPrecomputedBucketUrl(url: string): string | undefined {
  * are then read through the adapter, see `chunkUrlAtVersionTime`).
  */
 export function canChooseVersionTime(url: string): boolean {
-  return isVersionedUrl(url) || plainPrecomputedBucketUrl(url) !== undefined;
+  return isVersionedUrl(url) || plainPrecomputed(url) !== undefined;
 }
 
 /**
@@ -166,44 +177,70 @@ export function canChooseVersionTime(url: string): boolean {
 export function versionedKvStoreUrlOf(url: string): string | undefined {
   const existing = getVersionedKvStoreUrl(url);
   if (existing !== undefined) return setVersionTimeInUrl(existing, undefined);
-  const bucketUrl = plainPrecomputedBucketUrl(url);
-  return bucketUrl === undefined
+  const plain = plainPrecomputed(url);
+  return plain === undefined
     ? undefined
-    : bucketUrl + "|" + formatVersionedUrlPart(undefined);
+    : plain.directoryUrl + "|" + formatVersionedUrlPart(undefined);
 }
 
 /**
- * Chunk URL reading `url` (a plain GCS/S3 directory, e.g.
- * `gs://b/layer/8_8_40/`) as it was at `time`:
- * `gs://b/layer/8_8_40/|versioned:@<time>/`. Returned unchanged without a
- * time or for anything that is not a plain bucket URL, so such sources keep
- * showing the latest data.
+ * Directory of the layer's files as its data source reads them, which the
+ * paths in its `info` are relative to: `gs://b/layer/` from
+ * `precomputed://gs://b/layer`, `gs://b/layer/|versioned:` when it is read
+ * through the adapter. `undefined` when it is not a precomputed layer right in
+ * such a directory, e.g. another format or inside an archive.
+ */
+export function layerDirectoryUrlOf(url: string): string | undefined {
+  const plain = plainPrecomputed(url);
+  if (plain !== undefined) return plain.directoryUrl;
+  const directory = url.match(PRECOMPUTED_PATTERN)?.[1];
+  return directory !== undefined && getVersionedKvStoreUrl(url) === directory
+    ? kvstoreEnsureDirectoryPipelineUrl(directory)
+    : undefined;
+}
+
+/**
+ * Chunk URL reading `url` (a GCS/S3 directory, e.g. `gs://b/layer/8_8_40/`)
+ * as it was at `time`: `gs://b/layer/8_8_40/|versioned:@<time>/`, or
+ * `gs://b/layer/|versioned:@<time>/8_8_40/` when it is already read through
+ * the adapter without a time. Returned unchanged without a time, when the URL
+ * has its own time, and for anything that is not a plain file in such a
+ * bucket (e.g. it is in an archive).
  */
 export function chunkUrlAtVersionTime(
   url: string,
   time: number | undefined,
 ): string {
-  if (time === undefined || !BUCKET_URL_PATTERN.test(url)) return url;
+  if (time === undefined) return url;
+  if (getVersionedKvStoreUrl(url) === url && !hasVersionTimeInUrl(url)) {
+    return setVersionTimeInUrl(url, time);
+  }
+  if (!BUCKET_URL_PATTERN.test(url)) return url;
   return url + "|" + formatVersionedUrlPart(time);
 }
 
 /**
  * URL to load a data source with all of its files, metadata (`info`)
  * included, read as they were at `time`, e.g.
- * `gs://b/layer/|versioned:@<time>/|neuroglancer-precomputed:` for
- * `precomputed://gs://b/layer`. Used when the layer's metadata at that time
- * differs from the current one. Returned unchanged without a time or when a
- * time cannot be chosen for the source.
+ * `gs://b/|versioned:@<time>/layer/|neuroglancer-precomputed:` for
+ * `precomputed://gs://b/layer`. The adapter is at the bucket's root, so paths
+ * like `../mesh` in `info` still work. Used when the layer's metadata at that
+ * time may differ from the current one. Returned unchanged without a time,
+ * when the URL has its own, or when one cannot be chosen for the source.
  */
 export function dataSourceUrlAtVersionTime(
   url: string,
   time: number | undefined,
 ): string {
-  if (time === undefined) return url;
+  if (time === undefined || hasVersionTimeInUrl(url)) return url;
   if (isVersionedUrl(url)) return setVersionTimeInUrl(url, time);
-  const bucketUrl = plainPrecomputedBucketUrl(url);
-  if (bucketUrl === undefined) return url;
-  return (
-    bucketUrl + "|" + formatVersionedUrlPart(time) + PRECOMPUTED_PIPELINE_SUFFIX
-  );
+  const plain = plainPrecomputed(url);
+  if (plain === undefined) return url;
+  const { directoryUrl, fragment } = plain;
+  const [, root, path] = directoryUrl.match(BUCKET_ROOT_PATTERN) ?? [
+    undefined,
+    directoryUrl,
+    "",
+  ];
+  return `${root}|${formatVersionedUrlPart(time)}${path}|neuroglancer-precomputed:${fragment}`;
 }
