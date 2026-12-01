@@ -64,8 +64,6 @@ export class FragmentRecordParser {
   }
 }
 
-export class FragmentBatchUnsupportedError extends Error {}
-
 export type FragmentBatchFetch = (
   pieceIds: string[],
   signal: AbortSignal,
@@ -76,21 +74,24 @@ export const FRAGMENT_BATCH_MAX_PIECES = 10000;
 // More POSTs would exceed calcada's per-instance request limit.
 export const FRAGMENT_BATCH_MAX_CONCURRENT = 4;
 export const FRAGMENT_BATCH_MIN_SPLIT = 500;
+// A POST whose stream breaks is retried for the pieces it had not delivered yet.
+export const FRAGMENT_BATCH_MAX_ATTEMPTS = 4;
+export const FRAGMENT_BATCH_RETRY_BASE_MS = 500;
+
+export interface Fragment {
+  draco: Uint8Array;
+  manifest: Uint8Array;
+}
 
 interface PendingEntry {
   pieceId: string;
   signal: AbortSignal;
   aborted: boolean;
+  attempts: number;
   notifyAbort?: () => void;
   abortHandler?: () => void;
-  resolve: (value: { draco: Uint8Array; manifest: Uint8Array }) => void;
+  resolve: (value: Fragment | undefined) => void;
   reject: (error: unknown) => void;
-}
-
-function unsupportedError(): FragmentBatchUnsupportedError {
-  return new FragmentBatchUnsupportedError(
-    "calcada batch mesh fragment reads are not supported by this server",
-  );
 }
 
 /**
@@ -107,11 +108,10 @@ function unsupportedError(): FragmentBatchUnsupportedError {
  * still undispatched when a slot frees up — so a steady stream of read()
  * calls coalesces into large POSTs instead of one tiny POST per tick.
  *
- * `fetchBatch` may reject (e.g. a fetch wrapper that throws HttpError on a
- * non-2xx status) or resolve with a non-ok Response; both paths are checked
- * for the unsupported condition. On resolve, a 404 or 405 status marks the
- * reader unsupported. On reject, `isUnsupportedError` (default: never) gets
- * the thrown error and decides.
+ * A POST that fails or whose stream ends early is retried with backoff for
+ * the entries it had not settled yet, up to FRAGMENT_BATCH_MAX_ATTEMPTS POSTs
+ * per entry; then those entries reject. A piece the server has no mesh for
+ * resolves to undefined, and each POST with such pieces logs one warning.
  *
  * `sortPool` (default: none), if given, reorders the pool by piece id right
  * before each pump's dispatch, so pieces are no longer strictly FIFO.
@@ -121,29 +121,18 @@ export class FragmentBatchReader {
   private flushScheduled = false;
   private pool: PendingEntry[] = [];
   private inFlightCount = 0;
-  private supportedState: boolean | undefined = undefined;
 
   constructor(
     private fetchBatch: FragmentBatchFetch,
-    private isUnsupportedError: (error: unknown) => boolean = () => false,
     private sortPool?: (a: string, b: string) => number,
+    private retryBaseMs = FRAGMENT_BATCH_RETRY_BASE_MS,
   ) {}
-
-  get supported(): boolean | undefined {
-    return this.supportedState;
-  }
 
   pendingCount(): number {
     return this.pendingEntries.length;
   }
 
-  read(
-    pieceId: string,
-    signal: AbortSignal,
-  ): Promise<{ draco: Uint8Array; manifest: Uint8Array }> {
-    if (this.supportedState === false) {
-      return Promise.reject(unsupportedError());
-    }
+  read(pieceId: string, signal: AbortSignal): Promise<Fragment | undefined> {
     if (signal.aborted) {
       return Promise.reject(new DOMException("aborted", "AbortError"));
     }
@@ -152,6 +141,7 @@ export class FragmentBatchReader {
         pieceId,
         signal,
         aborted: false,
+        attempts: 0,
         resolve: (value) => {
           if (entry.abortHandler) {
             signal.removeEventListener("abort", entry.abortHandler);
@@ -240,41 +230,30 @@ export class FragmentBatchReader {
     const controller = new AbortController();
     let liveMembers = batch.length;
     for (const entry of batch) {
+      entry.attempts++;
       entry.notifyAbort = () => {
         if (--liveMembers === 0) controller.abort();
       };
     }
     let settledCount = 0;
+    let unavailable = 0;
     try {
-      let response: Response;
-      try {
-        response = await this.fetchBatch(
-          batch.map((entry) => entry.pieceId),
-          controller.signal,
-        );
-      } catch (error) {
-        if (this.isUnsupportedError(error)) {
-          this.rejectUnsupported(batch, settledCount);
-          return;
-        }
-        throw error;
-      }
+      const response = await this.fetchBatch(
+        batch.map((entry) => entry.pieceId),
+        controller.signal,
+      );
       if (!response.ok) {
-        if (response.status === 404 || response.status === 405) {
-          this.rejectUnsupported(batch, settledCount);
-          return;
-        }
         throw new Error(
           `calcada batch mesh fragment request failed with status ${response.status}`,
         );
       }
-      this.supportedState = true;
       const reader = response.body!.getReader();
       const parser = new FragmentRecordParser();
       while (settledCount < batch.length) {
         const { done, value } = await reader.read();
         if (done) break;
         for (const record of parser.push(value as Uint8Array<ArrayBuffer>)) {
+          if (record.status !== 0) unavailable++;
           this.settleEntry(batch[settledCount++], record);
         }
       }
@@ -284,20 +263,39 @@ export class FragmentBatchReader {
         );
       }
     } catch (error) {
-      this.rejectRemaining(batch, settledCount, error);
+      this.retryRemaining(batch.slice(settledCount), error);
     } finally {
       for (const entry of batch) entry.notifyAbort = undefined;
+      if (unavailable > 0) {
+        console.warn(
+          `calcada: ${unavailable} of ${batch.length} mesh fragments have no mesh on the server`,
+        );
+      }
     }
   }
 
-  private rejectRemaining(
-    batch: PendingEntry[],
-    fromIndex: number,
-    error: unknown,
-  ) {
-    for (let i = fromIndex; i < batch.length; i++) {
-      batch[i].reject(error);
+  // Entries a failed POST did not settle go back to the front of the pool
+  // after a backoff, unless they used up their attempts.
+  private retryRemaining(remaining: PendingEntry[], error: unknown) {
+    const retry: PendingEntry[] = [];
+    for (const entry of remaining) {
+      if (entry.aborted) {
+        entry.reject(new DOMException("aborted", "AbortError"));
+      } else if (entry.attempts >= FRAGMENT_BATCH_MAX_ATTEMPTS) {
+        entry.reject(error);
+      } else {
+        retry.push(entry);
+      }
     }
+    if (retry.length === 0) return;
+    const attempts = Math.max(...retry.map((entry) => entry.attempts));
+    setTimeout(
+      () => {
+        this.pool.unshift(...retry);
+        this.pumpQueue();
+      },
+      this.retryBaseMs * 2 ** (attempts - 1),
+    );
   }
 
   private settleEntry(entry: PendingEntry, record: FragmentRecord) {
@@ -306,19 +304,12 @@ export class FragmentBatchReader {
       return;
     }
     if (record.status !== 0) {
-      entry.reject(new Error("calcada mesh fragment unavailable"));
+      entry.resolve(undefined);
       return;
     }
     entry.resolve({
       draco: record.payload.slice(0, record.dracoLength),
       manifest: record.payload.slice(record.dracoLength),
     });
-  }
-
-  private rejectUnsupported(batch: PendingEntry[], fromIndex: number) {
-    this.supportedState = false;
-    for (let i = fromIndex; i < batch.length; i++) {
-      batch[i].reject(unsupportedError());
-    }
   }
 }

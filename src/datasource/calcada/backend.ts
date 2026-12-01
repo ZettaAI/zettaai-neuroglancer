@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-import { decodeDracoMesh } from "#src/async_computation/decode_draco_request.js";
 import { requestAsyncComputation } from "#src/async_computation/request.js";
 import {
   WithParameters,
@@ -47,7 +46,6 @@ import {
   getHttpSource,
   decodeCalcadaMultilodMesh,
 } from "#src/datasource/calcada/base.js";
-import { FragmentAdmissionLatch } from "#src/datasource/calcada/fragment_admission.js";
 import { FragmentBatchReader } from "#src/datasource/calcada/fragment_batch.js";
 import { FragmentSpatialIndex } from "#src/datasource/calcada/fragment_spatial.js";
 import { fetchUntilAvailable } from "#src/datasource/calcada/lut_retry.js";
@@ -57,13 +55,8 @@ import {
   shouldRetryManifestDownload,
   nextManifestRetryDelayMs,
 } from "#src/datasource/calcada/manifest_retry.js";
-import { parseMultilodManifest } from "#src/datasource/calcada/multilod_mesh.js";
 import { decodeManifestChunk } from "#src/datasource/precomputed/backend.js";
-import type { ShardedKvStore } from "#src/datasource/precomputed/sharded.js";
-import { getShardedKvStoreIfApplicable } from "#src/datasource/precomputed/sharded.js";
 import { WithSharedKvStoreContextCounterpart } from "#src/kvstore/backend.js";
-import type { KvStoreWithPath, ReadResponse } from "#src/kvstore/index.js";
-import { readKvStore } from "#src/kvstore/index.js";
 import type {
   FragmentChunk,
   FragmentSpatialHint,
@@ -104,62 +97,6 @@ import { withSharedVisibility } from "#src/visibility_priority/backend.js";
 import type { RPC } from "#src/worker_rpc.js";
 import { registerSharedObject, registerRPC } from "#src/worker_rpc.js";
 
-function downloadFragmentWithSharding(
-  fragmentKvStore: KvStoreWithPath,
-  fragmentId: string,
-  signal: AbortSignal,
-): Promise<ReadResponse> {
-  if (fragmentId && fragmentId.charAt(0) === "~") {
-    const parts = fragmentId.substring(1).split(":");
-    const byteRange = { offset: Number(parts[1]), length: Number(parts[2]) };
-    return readKvStore(
-      fragmentKvStore.store,
-      `${fragmentKvStore.path}initial/${parts[0]}`,
-      { signal, byteRange, throwIfMissing: true },
-    );
-  }
-  return readKvStore(
-    fragmentKvStore.store,
-    `${fragmentKvStore.path}dynamic/${fragmentId}`,
-    { signal, throwIfMissing: true },
-  );
-}
-
-function downloadFragment(
-  fragmentKvStore: KvStoreWithPath,
-  fragmentId: string,
-  parameters: MeshSourceParameters,
-  signal: AbortSignal,
-): Promise<ReadResponse> {
-  if (parameters.sharding) {
-    return downloadFragmentWithSharding(fragmentKvStore, fragmentId, signal);
-  } else {
-    return readKvStore(
-      fragmentKvStore.store,
-      `${fragmentKvStore.path}${fragmentId}`,
-      { signal, throwIfMissing: true },
-    );
-  }
-}
-
-async function decodeDracoFragmentChunk(
-  chunk: FragmentChunk,
-  response: Uint8Array,
-  signal: AbortSignal,
-) {
-  // Decode Draco on the async-computation worker pool rather than inline on the
-  // chunk worker: a neuron's many per-piece fragments then decode in parallel
-  // across the pool and off the thread that also runs 2D chunk decode and
-  // equivalence updates.
-  const { data: rawMesh } = await requestAsyncComputation(
-    decodeDracoMesh,
-    signal,
-    [response.buffer],
-    response,
-  );
-  assignMeshFragmentData(chunk, rawMesh);
-}
-
 // assignEmptyMesh assigns zero-geometry mesh data to a fragment. A piece with no
 // (or an empty/undecodable) mesh must STILL set chunk.meshData; otherwise the base
 // FragmentChunk.downloadSucceeded reads chunk.meshData (null) in getMeshDataSize
@@ -171,14 +108,6 @@ function assignEmptyMesh(chunk: FragmentChunk) {
     vertexPositions: new Float32Array(0),
     indices: new Uint32Array(0),
   });
-}
-
-// fetchOkImpl throws HttpError (rather than resolving a non-ok Response) on a
-// non-2xx status; 404/405 mean the server has no /fragments_batch endpoint.
-function isUnsupportedFragmentBatchError(error: unknown): boolean {
-  return (
-    error instanceof HttpError && (error.status === 404 || error.status === 405)
-  );
 }
 
 // Module-level reference to active ChunkedGraphLayers — used by
@@ -412,36 +341,6 @@ export class CalcadaMeshSource extends WithParameters(
     this.sharedKvStoreContext.kvStoreContext,
     this.parameters.manifestUrl,
   );
-  fragmentKvStore = this.sharedKvStoreContext.kvStoreContext.getKvStore(
-    this.parameters.fragmentUrl,
-  );
-  // Read per-piece multilod-draco meshes straight from the sharded mesh store.
-  // The sharded reader issues byte-range reads against {mesh_dir}/{shard}.shard,
-  // which calcada 302-redirects to the public bucket — so the mesh bytes never
-  // pass through calcada. undefined for legacy unsharded meshes (dynamic path).
-  shardedKvStore: ShardedKvStore | undefined = getShardedKvStoreIfApplicable(
-    this,
-    this.fragmentKvStore,
-    this.parameters.sharding,
-  );
-  // piece id → its combined [Draco][manifest] byte-range, supplied by calcada's
-  // /manifest. When present, downloadFragment reads the piece in one range
-  // request straight from the bucket instead of resolving the shard client-side.
-  fragLocations = new Map<
-    string,
-    {
-      shard: string;
-      offset: number;
-      dracoLength: number;
-      manifestLength: number;
-      // Full URL for split-piece meshes stored outside the source bucket
-      // (mesh_write_dir), served via calcada's authenticated proxy. When set,
-      // the blob is fetched from here instead of resolving shard against the
-      // source mesh bucket.
-      url?: string;
-    }
-  >();
-
   // Scores pieces by proximity to the current view so the batch pool and
   // fragment chunk priorities favor near, on-screen pieces first. Piece
   // centers arrive in nm; meshModelResolution converts them into the mesh's
@@ -449,10 +348,10 @@ export class CalcadaMeshSource extends WithParameters(
   // absent).
   spatialIndex = new FragmentSpatialIndex(this.parameters.meshModelResolution);
 
-  // Streaming batch reader for fragments the manifest resolved into a shard
-  // (no split-piece `url`); coalesces many piece reads issued in the same
-  // tick into a single POST instead of one range request per piece.
-  // Out-of-frustum pieces stay in the pool but sort after every in-view piece.
+  // Streaming batch reader, the only way mesh fragments are read: coalesces
+  // many piece reads issued in the same tick into a single POST instead of one
+  // range request per piece. Out-of-frustum pieces stay in the pool but sort
+  // after every in-view piece.
   fragmentBatch = new FragmentBatchReader(
     async (pieceIds, signal) => {
       const { fetchOkImpl, baseUrl } = this.manifestHttpSource;
@@ -462,7 +361,6 @@ export class CalcadaMeshSource extends WithParameters(
         signal,
       });
     },
-    isUnsupportedFragmentBatchError,
     (a, b) => this.spatialIndex.compare(a, b),
   );
 
@@ -490,11 +388,9 @@ export class CalcadaMeshSource extends WithParameters(
     }, TEN_MINUTES);
   }
 
-  // Fire-and-forget manifest fetch for a root likely to be selected next.
-  // Warms calcada's server-side root-pieces/frag-location caches (the cold
-  // /manifest cost) and stashes frag_locations for downloadFragment's direct range-read fast path;
-  // the chunk system still performs the real fetch when the root turns
-  // visible.
+  // Fire-and-forget manifest fetch for a root likely to be selected next, so
+  // its pieces' centers are known early; the chunk system still performs the
+  // real fetch when the root turns visible.
   prefetchManifest(segment: bigint) {
     const { parameters } = this;
     if (isBaseSegmentId(segment, parameters.nBitsForLayerId)) return;
@@ -507,7 +403,6 @@ export class CalcadaMeshSource extends WithParameters(
     })
       .then((response) => response.json())
       .then((response) => {
-        this.rememberFragmentLocations(response);
         const fragments = response?.fragments;
         if (Array.isArray(fragments)) {
           this.spatialIndex.setFromManifest(
@@ -532,23 +427,6 @@ export class CalcadaMeshSource extends WithParameters(
       | undefined;
     if (chunk !== undefined) {
       this.chunkManager.queueManager.updateChunkState(chunk, ChunkState.QUEUED);
-    }
-  }
-
-  private rememberFragmentLocations(response: any) {
-    const { fragLocations } = this;
-    const locations = response?.frag_locations;
-    if (locations && typeof locations === "object") {
-      for (const piece of Object.keys(locations)) {
-        const l = locations[piece];
-        fragLocations.set(`${piece}:0`, {
-          shard: l.shard,
-          offset: l.offset,
-          dracoLength: l.draco_length,
-          manifestLength: l.manifest_length,
-          url: l.url,
-        });
-      }
     }
   }
 
@@ -604,7 +482,6 @@ export class CalcadaMeshSource extends WithParameters(
       throw error;
     }
     this.manifestAttempts.delete(chunk);
-    this.rememberFragmentLocations(response);
     // Link every piece the manifest lists to its root (chunk.objectId), so a 3D
     // mesh pick anywhere on the mesh resolves piece->root even over a part with no
     // loaded 2D chunk (whose LUT trailer would otherwise be the only source of the
@@ -672,143 +549,18 @@ export class CalcadaMeshSource extends WithParameters(
   }
 
   async downloadFragment(chunk: FragmentChunk, signal: AbortSignal) {
-    // Calcada sends a location only for split pieces, which its proxy serves;
-    // it resolves every other piece itself in fragments_batch.
-    const loc = this.fragLocations.get(chunk.fragmentId!);
-    if (this.fragmentBatch.supported !== false && loc?.url === undefined) {
-      try {
-        const { draco, manifest } = await this.fragmentBatch.read(
-          chunk.fragmentId!,
-          signal,
-        );
-        const { data: rawMesh } = await requestAsyncComputation(
-          decodeCalcadaMultilodMesh,
-          signal,
-          [manifest.buffer, draco.buffer],
-          manifest,
-          draco,
-          this.parameters.vertexQuantizationBits,
-          this.parameters.lod,
-        );
-        if (rawMesh && rawMesh.vertexPositions.length > 0) {
-          assignMeshFragmentData(chunk, rawMesh);
-        } else {
-          assignEmptyMesh(chunk);
-        }
-        return;
-      } catch (error) {
-        if (signal.aborted) throw error;
-        // Endpoint missing or this piece failed in the batch: read it directly below.
-      }
-    }
-    if (loc !== undefined) {
-      let combined: Uint8Array;
-      if (loc.url) {
-        // Split-piece mesh lives in mesh_write_dir (a different bucket than the
-        // source shards); fetch the whole [Draco][manifest] blob via calcada's
-        // authenticated proxy rather than resolving shard against the source.
-        const resp = await this.manifestHttpSource.fetchOkImpl(loc.url, {
-          signal,
-        });
-        combined = new Uint8Array(await resp.arrayBuffer());
-      } else {
-        const combinedResponse = await readKvStore(
-          this.fragmentKvStore.store,
-          `${this.fragmentKvStore.path}${loc.shard}`,
-          {
-            signal,
-            byteRange: {
-              offset: loc.offset,
-              length: loc.dracoLength + loc.manifestLength,
-            },
-            throwIfMissing: true,
-            strictByteRange: true,
-          },
-        );
-        combined = new Uint8Array(
-          await combinedResponse.response.arrayBuffer(),
-        );
-      }
-      const dracoU8 = combined.slice(0, loc.dracoLength);
-      const manifestU8 = combined.slice(loc.dracoLength);
-      const { data: rawMesh } = await requestAsyncComputation(
-        decodeCalcadaMultilodMesh,
-        signal,
-        [manifestU8.buffer, dracoU8.buffer],
-        manifestU8,
-        dracoU8,
-        this.parameters.vertexQuantizationBits,
-        this.parameters.lod,
-      );
-      if (rawMesh && rawMesh.vertexPositions.length > 0) {
-        assignMeshFragmentData(chunk, rawMesh);
-      } else {
-        assignEmptyMesh(chunk);
-      }
-      return;
-    }
-
-    const { shardedKvStore } = this;
-    if (shardedKvStore === undefined) {
-      // Legacy unsharded mesh: fetch the whole per-piece Draco object.
-      const { response } = await downloadFragment(
-        this.fragmentKvStore,
-        chunk.fragmentId!,
-        this.parameters,
-        signal,
-      );
-      await decodeDracoFragmentChunk(
-        chunk,
-        new Uint8Array(await response.arrayBuffer()),
-        signal,
-      );
-      return;
-    }
-
-    // Sharded multilod-draco: read the piece's manifest, then the Draco blob
-    // that precedes it in the shard, decode + place client-side.
-    const pieceId = BigInt(chunk.fragmentId!.replace(/:0$/, ""));
-    const readResult = await shardedKvStore.readWithShardInfo(pieceId, {
-      signal,
-    });
-    if (readResult === undefined) {
-      // Missing piece (e.g. mesh not generated yet) → render nothing, don't crash.
+    const fragment = await this.fragmentBatch.read(chunk.fragmentId!, signal);
+    if (fragment === undefined) {
       assignEmptyMesh(chunk);
       return;
     }
-    const { response: manifestResponse, shardInfo } = readResult;
-    const manifestU8 = new Uint8Array(
-      await manifestResponse.response.arrayBuffer(),
-    );
-    // Parse here only to size the Draco byte-range; the pool re-parses to decode.
-    const manifest = parseMultilodManifest(manifestU8);
-    if (manifest.totalDracoSize === 0) {
-      assignEmptyMesh(chunk);
-      return;
-    }
-
-    const dracoResponse = await readKvStore(
-      this.fragmentKvStore.store,
-      shardInfo.shardPath,
-      {
-        signal,
-        byteRange: {
-          offset: shardInfo.offset - manifest.totalDracoSize,
-          length: manifest.totalDracoSize,
-        },
-        throwIfMissing: true,
-        strictByteRange: true,
-      },
-    );
-    const dracoU8 = new Uint8Array(await dracoResponse.response.arrayBuffer());
-    // Decode + place on the async-computation pool so a neuron's pieces decode
-    // in parallel across workers instead of serializing on the chunk thread.
+    const { draco, manifest } = fragment;
     const { data: rawMesh } = await requestAsyncComputation(
       decodeCalcadaMultilodMesh,
       signal,
-      [manifestU8.buffer, dracoU8.buffer],
-      manifestU8,
-      dracoU8,
+      [manifest.buffer, draco.buffer],
+      manifest,
+      draco,
       this.parameters.vertexQuantizationBits,
       this.parameters.lod,
     );
@@ -819,29 +571,10 @@ export class CalcadaMeshSource extends WithParameters(
     }
   }
 
-  private fragmentAdmission = new FragmentAdmissionLatch();
-
+  // Fragments are admission-free so a whole neuron enqueues in one promotion
+  // pass and lands in the same batch tick; the batch reader is the throttle.
   getFragmentDownloadSlots(chunk: FragmentChunk): number | undefined {
-    const fragmentId = chunk.fragmentId;
-    if (fragmentId === null) return undefined;
-    // Latched per download (see FragmentAdmissionLatch): the queue reads this
-    // at both the charge and release transitions, and both inputs below can
-    // change in between, so an unlatched value would leak queue capacity.
-    return this.fragmentAdmission.get(chunk, fragmentId, () => {
-      // Free admission only once batch support is CONFIRMED. While support
-      // is still unknown (before the first POST resolves), pieces charge
-      // normal slots: if the server turns out to lack the endpoint, the
-      // first wave falls back to per-piece direct reads and must stay
-      // slot-throttled — admission-free chunks would stampede GCS with the
-      // whole neuron at once.
-      if (this.fragmentBatch.supported !== true) return undefined;
-      if (this.fragLocations.get(fragmentId)?.url !== undefined)
-        return undefined;
-      // Batchable pieces are admission-free so the whole neuron enqueues in
-      // one promotion pass and lands in the same batch tick; the batch
-      // reader is the effective throttle.
-      return 0;
-    });
+    return chunk.fragmentId === null ? undefined : 0;
   }
 
   getFragmentKey(objectKey: string | null, fragmentId: string) {
