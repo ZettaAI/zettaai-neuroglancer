@@ -33,6 +33,7 @@ import {
   CALCADA_MESH_REFRESH_SEGMENT_RPC_ID,
   CALCADA_MESH_PREFETCH_SEGMENT_RPC_ID,
   CALCADA_BULK_LINK_RPC_ID,
+  CALCADA_LUT_VIEW_RPC_ID,
   ChunkedGraphSourceParameters,
   VolumeChunkSourceParameters as CalcadaVolumeChunkSourceParameters,
   VolumeChunkEncoding,
@@ -50,6 +51,8 @@ import {
 import { FragmentAdmissionLatch } from "#src/datasource/calcada/fragment_admission.js";
 import { FragmentBatchReader } from "#src/datasource/calcada/fragment_batch.js";
 import { FragmentSpatialIndex } from "#src/datasource/calcada/fragment_spatial.js";
+import type { LutView } from "#src/datasource/calcada/graph_view_match.js";
+import { sameLutView } from "#src/datasource/calcada/graph_view_match.js";
 import { fetchUntilAvailable } from "#src/datasource/calcada/lut_retry.js";
 import { buildManifestPath } from "#src/datasource/calcada/manifest_path.js";
 import {
@@ -183,11 +186,8 @@ function isUnsupportedFragmentBatchError(error: unknown): boolean {
 // Module-level reference to active ChunkedGraphLayers — used by
 // CalcadaVolumeChunkSource.download to build piece→root equivalences from
 // the LUT trailer of each chunk. Tracking the LAYER (not just its
-// equivalences) lets us read the layer's current branchId at download time
-// and skip layers whose branch doesn't match the chunk's branch — without
-// this filter, a main-branch chunk would link its LUT into a branch
-// layer's equivalences and (because of the "skip if piece already in
-// disjoint set" guard) the branch's own LUT would be silently dropped.
+// equivalences) lets us read the view it shows when a LUT arrives and skip
+// layers showing another one (see linkEquivalences).
 const allActiveChunkedGraphLayers = new Set<ChunkedGraphLayer>();
 
 // Decoder map for calcada chunk formats
@@ -239,20 +239,19 @@ function parseLutTrailer(buffer: ArrayBuffer): {
   return { pieces, roots };
 }
 
-// linkChunkEquivalences feeds piece→root pairs into each matching layer's
-// segmentEquivalences so the whole visible volume colours by root without a
-// selection. Only layers whose current branchId matches the chunk's branchId
-// are updated — otherwise a main-branch chunk poisons a branch layer's
-// equivalences (piece→main_root) and the branch layer's own chunk LUT is
-// silently skipped by the "already in disjoint set" guard, leaving the branch
-// displayed as the main view.
-function linkChunkEquivalences(
+// linkEquivalences feeds piece→root pairs into the segmentEquivalences of each
+// layer they are meant for, so the whole visible volume colours by root
+// without a selection. A layer showing another view (group, branch or time)
+// must be left out: the pairs would poison its equivalences, and its own LUT
+// would then be silently skipped by the "already in disjoint set" guard,
+// leaving it displayed as that other view.
+function linkEquivalences(
   pieces: BigUint64Array,
   roots: BigUint64Array,
-  branchId: number,
+  meantFor: (layer: ChunkedGraphLayer) => boolean,
 ) {
   for (const layer of allActiveChunkedGraphLayers) {
-    if (layer.branchId.value !== branchId) continue;
+    if (!meantFor(layer)) continue;
     const equivs = layer.segmentEquivalences;
     const pairs: bigint[] = [];
     const n = Math.min(pieces.length, roots.length);
@@ -269,11 +268,32 @@ function linkChunkEquivalences(
       const buf = new BigUint64Array(pairs);
       equivs.rpc.invoke(
         CALCADA_BULK_LINK_RPC_ID,
-        { id: equivs.rpcId, pairs: buf.buffer },
+        {
+          layer: layer.rpcId,
+          lutRevision: layer.lutView.lutRevision,
+          pairs: buf.buffer,
+        },
         [buf.buffer],
       );
     }
   }
+}
+
+// A manifest fills only the layers at the branch and time it was read for.
+// Each layer's view is taken before the request: one that has changed by the
+// time the manifest arrives must not get its pairs.
+function layersShowing(branchId: number, timestampMs: number | undefined) {
+  const views = new Map<ChunkedGraphLayer, LutView>();
+  for (const layer of allActiveChunkedGraphLayers) {
+    const { lutView } = layer;
+    if (
+      (lutView.timestamp ?? 0) === (timestampMs ?? 0) &&
+      lutView.branchId === branchId
+    ) {
+      views.set(layer, lutView);
+    }
+  }
+  return views;
 }
 
 /**
@@ -309,7 +329,7 @@ export class CalcadaVolumeChunkSource extends WithParameters(
     // Voxels: calcada _rp 302-redirects to the public bucket (base / per-branch
     // overlay / time-travel generation); fetchOkImpl follows the redirect to
     // GCS. The mapping comes from a parallel ?lut_only=true trailer.
-    const { timestampMs, branchId, generation } = this.parameters;
+    const { timestampMs, branchId, generation, lutRevision } = this.parameters;
     const httpStore = kvStore.store as any;
     const q: string[] = [];
     if (timestampMs && timestampMs > 0)
@@ -348,7 +368,13 @@ export class CalcadaVolumeChunkSource extends WithParameters(
     const rawChunk = await voxelResp.arrayBuffer();
     // Link equivalences before decoding so they're ready when the chunk renders.
     const { pieces, roots } = parseLutTrailer(lutBuffer);
-    if (pieces.length > 0) linkChunkEquivalences(pieces, roots, branchId);
+    if (pieces.length > 0) {
+      // The view this source reads, not the one shown when the LUT arrives.
+      const read = { lutRevision, branchId, timestamp: timestampMs };
+      linkEquivalences(pieces, roots, ({ lutView }) =>
+        sameLutView(read, lutView),
+      );
+    }
     await this.chunkDecoder(chunk, signal, rawChunk);
   }
 }
@@ -500,7 +526,12 @@ export class CalcadaMeshSource extends WithParameters(
     if (this.chunks.has(getObjectKey(segment))) return;
     const { fetchOkImpl, baseUrl } = this.manifestHttpSource;
     const branchId = this.branchId?.value ?? parameters.branchId;
-    const manifestPath = buildManifestPath(segment, parameters.lod, branchId);
+    const manifestPath = buildManifestPath(
+      segment,
+      parameters.lod,
+      branchId,
+      parameters.timestampMs,
+    );
     void fetchOkImpl(baseUrl + manifestPath, {})
       .then((response) => response.json())
       .then((response) => {
@@ -561,7 +592,9 @@ export class CalcadaMeshSource extends WithParameters(
       chunk.objectId,
       parameters.lod,
       branchId,
+      parameters.timestampMs,
     );
+    const requestedFor = layersShowing(branchId, parameters.timestampMs);
     let response: any;
     try {
       response = await (
@@ -612,7 +645,7 @@ export class CalcadaMeshSource extends WithParameters(
     // mesh pick anywhere on the mesh resolves piece->root even over a part with no
     // loaded 2D chunk (whose LUT trailer would otherwise be the only source of the
     // mapping). The manifest is fetched for a currently-visible root, so its
-    // piece->root is current; linkChunkEquivalences is link-once, so it never
+    // piece->root is current; linkEquivalences is link-once, so it never
     // overrides a piece the authoritative LUT already mapped, and
     // refreshChunkSources clears equivalences after every edit. Fragment ids are
     // strings ("{piece}:0", per getFragmentPickId).
@@ -664,10 +697,15 @@ export class CalcadaMeshSource extends WithParameters(
         }
       }
       if (count > 0) {
-        linkChunkEquivalences(
+        linkEquivalences(
           pieces.subarray(0, count),
           roots.subarray(0, count),
-          branchId,
+          (layer) => {
+            const requested = requestedFor.get(layer);
+            return (
+              requested !== undefined && sameLutView(requested, layer.lutView)
+            );
+          },
         );
       }
     }
@@ -1078,7 +1116,8 @@ export class ChunkedGraphLayer extends withSegmentationLayerBackendState(
   localPosition: SharedWatchableValue<Float32Array>;
   leafRequestsActive: SharedWatchableValue<boolean>;
   nBitsForLayerId: SharedWatchableValue<number>;
-  branchId: SharedWatchableValue<number>;
+  /** The view whose LUT the layer holds. */
+  lutView: LutView;
 
   constructor(rpc: RPC, options: any) {
     super(rpc, options);
@@ -1088,12 +1127,11 @@ export class ChunkedGraphLayer extends withSegmentationLayerBackendState(
     this.localPosition = rpc.get(options.localPosition);
     this.leafRequestsActive = rpc.get(options.leafRequestsActive);
     this.nBitsForLayerId = rpc.get(options.nBitsForLayerId);
-    this.branchId = rpc.get(options.branchId);
+    this.lutView = options.lutView;
 
     // Register this layer so CalcadaVolumeChunkSource.download can apply
-    // the chunk's piece→root LUT trailer to the matching layer's
-    // equivalences. Matching is by branchId — see download() for the
-    // rationale.
+    // the chunk's piece→root LUT trailer to the equivalences of the layers
+    // showing the view it was read for.
     allActiveChunkedGraphLayers.add(this);
     this.registerDisposer(() => {
       allActiveChunkedGraphLayers.delete(this);
@@ -1104,6 +1142,20 @@ export class ChunkedGraphLayer extends withSegmentationLayerBackendState(
         this.updateChunkPriorities();
       }),
     );
+  }
+
+  /**
+   * Starts an empty LUT for `lutView`. Always cleared here: the page sends its
+   * own clear only when its LUT is not empty, and a pair left behind would
+   * keep the new view's root for that piece from ever being linked.
+   */
+  showLutView(lutView: LutView) {
+    this.lutView = lutView;
+    const { segmentEquivalences } = this;
+    if (segmentEquivalences.disjointSets.clear()) {
+      segmentEquivalences.changed.dispatch();
+    }
+    segmentEquivalences.flushTableMirror();
   }
 
   attach(
@@ -1177,6 +1229,12 @@ registerRPC(CHUNKED_GRAPH_RENDER_LAYER_UPDATE_SOURCES_RPC_ID, function (x) {
   >;
   attachment.state!.displayDimensionRenderInfo = x.displayDimensionRenderInfo;
   layer.chunkManager.scheduleUpdateChunkPriorities();
+});
+
+registerRPC(CALCADA_LUT_VIEW_RPC_ID, function (x) {
+  const layer = this.get(x.layer) as ChunkedGraphLayer | undefined;
+  // Undefined once the layer is removed.
+  layer?.showLutView(x.lutView);
 });
 
 registerRPC(CALCADA_MESH_NEW_SEGMENT_RPC_ID, function (x) {

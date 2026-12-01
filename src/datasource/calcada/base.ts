@@ -53,6 +53,9 @@ export const CALCADA_MESH_REFRESH_SEGMENT_RPC_ID =
 export const CALCADA_MESH_PREFETCH_SEGMENT_RPC_ID =
   "CalcadaMeshSource:PrefetchSegment";
 export const CALCADA_BULK_LINK_RPC_ID = "CalcadaChunkedGraphLayer:BulkLink";
+// The group's LUT was cleared: carries its new LutView. The worker clears its
+// own LUT on this message, whatever the page's LUT holds (TM-485).
+export const CALCADA_LUT_VIEW_RPC_ID = "CalcadaChunkedGraphLayer:LutView";
 
 // Off-thread decode of a per-piece multilod-draco mesh: parse the manifest,
 // decode + place the LOD-0 fragments, and merge into one mesh. Runs on the
@@ -84,15 +87,16 @@ export class VolumeChunkSourceParameters {
   // sources, so switching them automatically invalidates cached chunks.
   timestampMs: number;
   branchId: number;
-  // generation increments every time GraphConnection refreshes the chunk
-  // sources after a time-travel / branch toggle. Including it in the
-  // parameters hash forces a fresh chunk source instance (and therefore a
-  // fresh download + LUT re-processing) on each toggle, so the cleared
-  // segmentEquivalences get repopulated from the actual on-disk LUT for the
-  // new state — instead of being reused from a previously-cached chunk that
-  // would skip the LUT-link step (it only runs for pieces not already in
-  // the disjoint set).
+  // Page-wide refresh number, sent as `_g` (see chunk_refresh_number.ts).
   generation: number;
+  // `GraphView.lutRevision` of the layer's group (0 without a group); never
+  // sent to the server. Including it in the parameters hash forces a fresh
+  // chunk source instance (and therefore a fresh download + LUT
+  // re-processing) after each LUT clear, so the cleared segmentEquivalences
+  // get repopulated from the actual LUT for the new state — instead of being
+  // reused from a previously-cached chunk that would skip the LUT-link step
+  // (it only runs for pieces not already in the disjoint set).
+  lutRevision: number;
 
   static RPC_ID = "calcada/VolumeChunkSource";
 }
@@ -111,6 +115,9 @@ export class MeshSourceParameters {
   vertexQuantizationBits: number;
   nBitsForLayerId: number;
   branchId: number;
+  // Graph time (epoch milliseconds) the manifests are read at; unset = latest.
+  // A parameter, so each time has its own source and its own manifest chunks.
+  timestampMs?: number;
   // The mesh's own voxel model-space resolution (nm/voxel per axis) — the
   // mesh metadata transform's diagonal alone (see meshModelResolution), NOT
   // the graph's base resolution or any product with it, since a mesh can be

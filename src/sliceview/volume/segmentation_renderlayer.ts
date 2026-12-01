@@ -492,6 +492,9 @@ export class SegmentationRenderLayer extends SliceViewVolumeRenderLayer<ShaderPa
     return this.multiscaleSource.getSources({
       ...options,
       discreteValues: true,
+      // Zetta (TM-485): the view of this layer's own group, so each group
+      // reads its own time even when groups share a data source.
+      graphView: this.displayState.segmentationGroupState.value.graphView.value,
     });
   }
 

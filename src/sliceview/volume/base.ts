@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import type { GraphView } from "#src/segmentation_graph/graph_view.js";
 import type {
   ChunkLayoutOptions,
   SliceViewChunkSource,
@@ -55,6 +56,12 @@ export const DEFAULT_MAX_VOXELS_PER_CHUNK_LOG2 = 18;
 
 export interface VolumeSourceOptions extends SliceViewSourceOptions {
   discreteValues?: boolean;
+  /**
+   * Zetta (TM-485): the graph view of the segmentation layer's group. Only
+   * sources that read a graph (Calcada) use it; `undefined` reads the latest
+   * data.
+   */
+  graphView?: GraphView;
 }
 
 /**

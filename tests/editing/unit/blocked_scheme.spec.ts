@@ -15,7 +15,10 @@
  */
 
 import { describe, expect, test } from "vitest";
-import { blockedSchemeOf } from "#src/editing/ui/layer_kind.js";
+import {
+  blockedSchemeOf,
+  readsVersionedData,
+} from "#src/editing/ui/layer_kind.js";
 import type { ManagedUserLayer } from "#src/layer/index.js";
 
 function managedWithUrls(...urls: string[]) {
@@ -31,6 +34,24 @@ function managedAtTime(versionTime: number | undefined, ...urls: string[]) {
     },
   } as unknown as ManagedUserLayer;
 }
+
+describe("readsVersionedData", () => {
+  const PAST_URL =
+    "middleauth+https://s/l/|versioned:@2026-11-10T12:00:00Z/|neuroglancer-precomputed:";
+
+  test("another blocked scheme does not hide a versioned url", () => {
+    expect(blockedSchemeOf(managedWithUrls(PAST_URL))).toBe("middleauth");
+    expect(readsVersionedData(managedWithUrls(PAST_URL))).toBe(true);
+  });
+
+  test("a chosen time, any source, and current data", () => {
+    const url = "precomputed://gs://b/layer";
+    expect(readsVersionedData(managedAtTime(1000, url))).toBe(true);
+    expect(readsVersionedData(managedWithUrls(url, PAST_URL))).toBe(true);
+    expect(readsVersionedData(managedWithUrls(url))).toBe(false);
+    expect(readsVersionedData(undefined)).toBe(false);
+  });
+});
 
 describe("blockedSchemeOf", () => {
   test.for([

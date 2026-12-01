@@ -207,7 +207,7 @@ import {
   serializeTooling,
   type ToolingPersistState,
 } from "#src/editing/tooling/tooling_persist.js";
-import { layerKindOf } from "#src/editing/ui/layer_kind.js";
+import { layerKindOf, readsVersionedData } from "#src/editing/ui/layer_kind.js";
 import type { SegmentationUserLayer } from "#src/layer/segmentation/index.js";
 import { getSegmentEquivalences } from "#src/segmentation_display_state/base.js";
 import { getBaseObjectColor } from "#src/segmentation_display_state/frontend.js";
@@ -1277,6 +1277,7 @@ export class EditSessionHost extends RefCounted {
     if (this.activeSession.value !== undefined) {
       throw new Error("A session is already active");
     }
+    this.assertCurrentData(config.layers);
 
     // Capture any persisted tooling BEFORE `writeIntentToState` overwrites the
     // intent with a fresh config-derived block (TM-315 restore). For a fresh
@@ -1304,10 +1305,18 @@ export class EditSessionHost extends RefCounted {
     let session: EditSession;
     try {
       const historyPolicy = await this.historyPolicyFor(config);
+      this.assertCurrentData(config.layers);
       session = await EditSession.open(
         { ...libraryConfig, historyPolicy },
         adapters,
       );
+      try {
+        this.assertCurrentData(config.layers);
+      } catch (err) {
+        // A time was chosen while the session opened; nothing is painted yet.
+        await session.discard().catch(() => {});
+        throw err;
+      }
       // Before the first write: stroke before-images and after-images copy the
       // chunk but hash it only when a save reads the hash (TM-373).
       deferContentHashing(session.overlay);
@@ -1399,6 +1408,35 @@ export class EditSessionHost extends RefCounted {
       throw err;
     }
     return session;
+  }
+
+  /**
+   * Saving writes to the bucket's current files, so a session on past data
+   * would overwrite the live layer with it (TM-485).
+   */
+  private assertCurrentData(
+    layers: readonly { layerId: string }[],
+    refused = "Edit session not opened",
+  ) {
+    const blocked = layers
+      .map(({ layerId }) => layerId)
+      .filter((layerId) =>
+        readsVersionedData(
+          this.viewer.layerManager.getLayerByName(layerId) ?? undefined,
+        ),
+      );
+    if (blocked.length > 0) throw new PastDataError(refused, blocked);
+  }
+
+  /**
+   * Ask right before each write: a time can be chosen after a session opened
+   * or closed, while its edits still wait to be saved. They are kept.
+   */
+  private assertSavesToCurrentData(layerIds: Iterable<string>) {
+    this.assertCurrentData(
+      Array.from(new Set(layerIds), (layerId) => ({ layerId })),
+      "Not saved, your edits are kept",
+    );
   }
 
   /**
@@ -1825,6 +1863,10 @@ export class EditSessionHost extends RefCounted {
     if (this.saveAbortController !== undefined) {
       throw new Error("A save is already in flight");
     }
+    const savedLayerIds =
+      layerIds ?? session.config.layers.map((layer) => layer.layerId);
+    // Also before the conflict scan, which must not compare with past data.
+    this.assertSavesToCurrentData(savedLayerIds);
     const controller = new AbortController();
     this.saveAbortController = controller;
     this.saveInProgress.value = true;
@@ -1895,6 +1937,7 @@ export class EditSessionHost extends RefCounted {
         }
       }
       const regions = this.requireSessionRegions();
+      this.assertSavesToCurrentData(savedLayerIds);
       const result = await this.saveTarget.withSessionRegions(regions, () =>
         session.save(layerIds, controller.signal),
       );
@@ -2570,6 +2613,7 @@ export class EditSessionHost extends RefCounted {
             ) ?? c.bytes,
         })),
       };
+      this.assertSavesToCurrentData(payload.layerIds);
       await this.saveTarget.withSessionRegions(
         this.requireSessionRegions(),
         () => this.saveTarget.save(payload, controller.signal),
@@ -2823,6 +2867,7 @@ export class EditSessionHost extends RefCounted {
               "save them before starting another session on this layer",
           );
         }
+        this.assertSavesToCurrentData([layerId]);
         layerResult = await this.saveTarget.withSessionRegions(regions, () =>
           this.saveTarget.save(payload),
         );
@@ -3099,6 +3144,7 @@ export class EditSessionHost extends RefCounted {
     // we abandon this attempt rather than mis-applying stale config.
     const intent = this.state.value.value;
     if (intent === null) return;
+    if (this.refusesPastDataRestore(intent)) return;
 
     // Restore is annotation-independent (TM-299): the region is reconstructed
     // from `intent.region` (self-describing `lo`/`hi` + `dimensions`), so a
@@ -3115,6 +3161,7 @@ export class EditSessionHost extends RefCounted {
         );
         for (const resolution of layer.resolutions) {
           if (!availableResolutions.has(resolution)) {
+            if (this.refusesPastDataRestore(intent)) return;
             this.failRestore(
               `Edit session reference invalid: resolution ${JSON.stringify(resolution)} unavailable on layer ${JSON.stringify(layer.layerId)}.`,
             );
@@ -3123,6 +3170,7 @@ export class EditSessionHost extends RefCounted {
         }
       } catch (err) {
         if (!this.intentIsStillCurrent(intent)) return;
+        if (this.refusesPastDataRestore(intent)) return;
         const message = err instanceof Error ? err.message : String(err);
         this.failRestore(`Edit session reference invalid: ${message}`);
         return;
@@ -3147,8 +3195,27 @@ export class EditSessionHost extends RefCounted {
     try {
       await this.openSession(config);
     } catch (err) {
+      if (this.refusesPastDataRestore(intent)) return;
       const message = err instanceof Error ? err.message : String(err);
       this.failRestore(`Could not re-open session: ${message}`);
+    }
+  }
+
+  /**
+   * Not `failRestore`: that erases the session's record, which a reload can
+   * still restore once the layers show current data.
+   */
+  private refusesPastDataRestore(intent: EditSessionIntent): boolean {
+    try {
+      this.assertCurrentData(intent.layers);
+      return false;
+    } catch (err) {
+      if (!(err instanceof PastDataError)) throw err;
+      StatusMessage.showTemporaryMessage(
+        `${err.message} Then reload to resume the session.`,
+        10000,
+      );
+      return true;
     }
   }
 
@@ -4809,6 +4876,15 @@ export class EditSessionHost extends RefCounted {
   private failRestore(message: string): void {
     StatusMessage.showTemporaryMessage(message, 8000);
     this.state.value.value = null;
+  }
+}
+
+/** Layers that show past or `|versioned:` data cannot be edited or saved to. */
+class PastDataError extends Error {
+  constructor(refused: string, layerIds: readonly string[]) {
+    super(
+      `${refused}: ${layerIds.join(", ")} may show past data. Clear the layer's time and remove "|versioned:" from its URL.`,
+    );
   }
 }
 

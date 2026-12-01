@@ -16,7 +16,8 @@
 
 #neuroglancer-status-container {
   position: absolute;
-  bottom: 0px;
+  /* Zetta (TM-485): messages and tool panels stay above the time footer. */
+  bottom: var(--neuroglancer-time-footer-height, 0px);
   z-index: 100;
   background-color: #808080;
   color: white;

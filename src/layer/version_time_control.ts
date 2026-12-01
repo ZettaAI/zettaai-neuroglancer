@@ -160,6 +160,23 @@ async function getLayerHistory(
 }
 
 /**
+ * True when the layer can be viewed at a chosen time: one of its sources is in
+ * a GCS/S3 bucket whose file versions we may list. The check lists the
+ * versions of the layer's `info` file only.
+ */
+export async function canViewLayerAtVersionTime(
+  layer: UserLayer,
+): Promise<boolean> {
+  const store = layerVersionedStore(layer);
+  if (store === undefined) return false;
+  try {
+    return (await getLayerHistory(store)).status === "available";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * State behind the "Version history" time picker.
  *
  * The picker writes every change into `intermediateTimestamp` (a draft). A

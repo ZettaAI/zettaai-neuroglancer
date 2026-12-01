@@ -39,6 +39,7 @@ import {
   PLACE_ONE_TABLE_NOTE,
   PLACE_ON_MAIN_NOTE,
   PLACE_PAST_NOTE,
+  WRITE_PAST_NOTE,
   pinnedSelection,
   PLACE_POINT_COUNT_NOTE,
   RootFailures,
@@ -1986,6 +1987,75 @@ describe("CalcadaAnnotationTablesSession", () => {
       state.setTicked(["syn", "mark"]);
       expect(disarmPlacement).toHaveBeenCalled();
       expect(session.isPlacing()).toBe(false);
+    });
+
+    describe("a time chosen after an edit was started", () => {
+      async function startEditing() {
+        const graph = fakeGraph(["syn"], {
+          canWrite: true,
+          pointNames: SINGLE_POINT,
+          createdOn: 10n,
+        });
+        const started = startSession(graph, {
+          ticked: ["syn"],
+          visible: [10n],
+        });
+        await settle();
+        const chooseTime = () => {
+          (
+            started.connection.timestamp as WatchableValue<number | undefined>
+          ).value = EXPLICIT_TIMESTAMP_MS;
+        };
+        return { ...started, graph, chooseTime };
+      }
+
+      it("saves no payload and says why", async () => {
+        const { session, graph, chooseTime } = await startEditing();
+        const editing = session.rowEditing("syn", "syn:10")!;
+        chooseTime();
+        await expect(editing.save({ size: 7 })).rejects.toThrow(
+          WRITE_PAST_NOTE,
+        );
+        expect(graph.updates).toEqual([]);
+      });
+
+      it("creates no row", async () => {
+        const { sources, graph, chooseTime } = await startEditing();
+        chooseTime();
+        const reference = sources.get("syn")!.add(placedPoint([1, 1, 1]));
+        await settle();
+        expect(graph.creates).toEqual([]);
+        reference.dispose();
+      });
+
+      it("creates no row when the write itself had already started", async () => {
+        const { session, graph, chooseTime } = await startEditing();
+        chooseTime();
+        // The source's own check, made before the request, is bypassed.
+        await expect(
+          (
+            session as unknown as {
+              createRow(table: string, row: unknown): Promise<unknown>;
+            }
+          ).createRow("syn", placedPoint([1, 1, 1])),
+        ).rejects.toThrow(WRITE_PAST_NOTE);
+        expect(graph.creates).toEqual([]);
+      });
+
+      it("deletes no row", async () => {
+        const { session, graph, sources, chooseTime } = await startEditing();
+        const row = sources.get("syn")!.get("syn:10")!;
+        chooseTime();
+        // The source's own check, made before the request, is bypassed.
+        await expect(
+          (
+            session as unknown as {
+              deleteRow(table: string, row: unknown): Promise<void>;
+            }
+          ).deleteRow("syn", row),
+        ).rejects.toThrow(WRITE_PAST_NOTE);
+        expect(graph.deletes).toEqual([]);
+      });
     });
 
     it("writes a placed point in table voxels, rereads only its root and selects its row", async () => {
