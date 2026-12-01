@@ -184,9 +184,11 @@ describe("what a timestamped link does not freeze", () => {
     expect(liveLayerNames(state, [])).toEqual(["partly pinned", "current"]);
   });
 
-  it("warns about 3D, and names no live layers when there are none", () => {
+  it("warns about skeletons and graphene meshes, and names no live layers when there are none", () => {
     const message = timestampedShareMessage(["calcada"], NOW);
-    expect(message).toContain("3D meshes and skeletons may show another time");
+    expect(message).toContain(
+      "Skeletons and graphene meshes may show another time.",
+    );
     expect(message).not.toContain("Not frozen");
   });
 });

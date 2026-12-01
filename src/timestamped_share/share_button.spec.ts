@@ -147,7 +147,7 @@ test("the button's hint is the short styled one, not the browser's own", () => {
   ).split("\n");
   expect(summary).toBe("Copy a link with the current time");
   expect(details.join(" ")).toContain("Shift+click on Share");
-  expect(details.join(" ")).toContain("3D may show another time");
+  expect(details.join(" ")).toContain("Skeletons and graphene 3D may differ");
   for (const line of [summary, ...details]) {
     expect(line.length).toBeLessThanOrEqual(45);
   }
@@ -175,7 +175,7 @@ test("the message names what is not frozen, also a layer still loading", async (
   expect(messages[0]).toContain(
     "Not frozen, will show current data: slow, plain.",
   );
-  expect(messages[0]).toContain("3D meshes and skeletons");
+  expect(messages[0]).toContain("Skeletons and graphene meshes");
 });
 
 test("the message names the only layer when it is still loading", async () => {
