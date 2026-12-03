@@ -145,7 +145,7 @@ describe("freezeLayersInState", () => {
 describe("timestampedShareMessage", () => {
   it("names the frozen layers", () => {
     expect(timestampedShareMessage(["calcada", "img"], NOW)).toMatch(
-      /^Timestamped share link copied to clipboard: calcada, img frozen at /,
+      /^Timestamped share link copied to clipboard\. Frozen: calcada, img, at /,
     );
   });
 
@@ -227,11 +227,15 @@ describe("what a timestamped link does not freeze", () => {
     ]);
   });
 
-  it("warns about skeletons and graphene meshes, and names no live layers when there are none", () => {
-    const message = timestampedShareMessage(["calcada"], NOW);
-    expect(message).toContain(
-      "Skeletons and graphene meshes may show another time.",
+  it("says a layer that had a time keeps it", () => {
+    expect(timestampedShareMessage(["calcada"], NOW)).toContain(
+      ", or at its own time if a layer already had one.",
     );
+  });
+
+  it("warns about no part of a layer, and names no live layers when there are none", () => {
+    const message = timestampedShareMessage(["calcada"], NOW);
+    expect(message).not.toMatch(/skeleton|graphene|another time/i);
     expect(message).not.toContain("Not frozen");
   });
 });

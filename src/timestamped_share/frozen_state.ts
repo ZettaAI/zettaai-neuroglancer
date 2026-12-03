@@ -173,7 +173,7 @@ export function freezeLayersInState(
 
 /** A bold first line, then details; which layers froze is said after the click. */
 export const TIMESTAMPED_SHARE_TOOLTIP =
-  "Copy a link with the current time\nSame as Shift+click on Share.\nSkeletons and graphene 3D may differ.";
+  "Copy a link with the current time\nSame as Shift+click on Share.";
 
 /** Local date and time, to the second, for messages and the footer. */
 export function formatFrozenTime(time: number): string {
@@ -207,5 +207,5 @@ export function timestampedShareMessage(
       ? ""
       : ` Not frozen, will show current data: ${liveNames.join(", ")}.`;
   const segments = segmentNotes.map((note) => ` ${note}`).join("");
-  return `Timestamped share link copied to clipboard: ${frozenLayerNames.join(", ")} frozen at ${formatFrozenTime(time)}; a layer that already had a time keeps it.${live}${segments} Skeletons and graphene meshes may show another time.`;
+  return `Timestamped share link copied to clipboard. Frozen: ${frozenLayerNames.join(", ")}, at ${formatFrozenTime(time)}, or at its own time if a layer already had one.${live}${segments}`;
 }

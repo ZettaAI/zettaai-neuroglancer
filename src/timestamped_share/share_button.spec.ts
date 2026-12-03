@@ -147,7 +147,7 @@ test("the button's hint is the short styled one, not the browser's own", () => {
   ).split("\n");
   expect(summary).toBe("Copy a link with the current time");
   expect(details.join(" ")).toContain("Shift+click on Share");
-  expect(details.join(" ")).toContain("Skeletons and graphene 3D may differ");
+  expect(details.join(" ")).not.toMatch(/skeleton|graphene|differ/i);
   for (const line of [summary, ...details]) {
     expect(line.length).toBeLessThanOrEqual(45);
   }
@@ -171,11 +171,11 @@ test("the message names what is not frozen, also a layer still loading", async (
   click(share.timestampedButton);
   const { layer } = await shared();
   expect(layer("slow").timestamp).toBeUndefined();
-  expect(messages[0]).toContain("calcada frozen at");
+  expect(messages[0]).toContain("Frozen: calcada, at ");
   expect(messages[0]).toContain(
     "Not frozen, will show current data: slow, plain.",
   );
-  expect(messages[0]).toContain("Skeletons and graphene meshes");
+  expect(messages[0]).not.toMatch(/skeleton|graphene|another time/i);
 });
 
 test("the message names the only layer when it is still loading", async () => {
