@@ -26,6 +26,7 @@ export interface FragmentSphere {
 const UNKNOWN_SCORE = Number.MAX_SAFE_INTEGER / 2;
 export const SMALL_PIECE_VOXELS = 500;
 const OUT_OF_VIEW_OFFSET = Number.MAX_SAFE_INTEGER;
+const SMALL_PIECE_BIAS = 0.5;
 
 export type Resolution = readonly [number, number, number];
 
@@ -45,6 +46,11 @@ function normalizeResolution(resolution: Resolution | undefined): Resolution {
 }
 
 type Category = "in" | "unknown" | "out";
+
+function categoryRank(score: number): number {
+  if (score < UNKNOWN_SCORE) return 0;
+  return score === UNKNOWN_SCORE ? 1 : 2;
+}
 
 // Piece centers/radii are stored in nm (see FragmentSphere); focusModel and
 // clippingPlanes are in the mesh's MODEL space, which is voxels at the
@@ -240,12 +246,16 @@ export class FragmentSpatialIndex {
   priorityBias(fragmentId: string): number {
     this.ensureCache();
     const bias = this.biasCache!.get(fragmentId) ?? this.fill(fragmentId).bias;
-    return bias - this.loadRound(fragmentId);
+    return bias - SMALL_PIECE_BIAS * this.loadRound(fragmentId);
   }
 
   compare(a: string, b: string): number {
+    const scoreA = this.score(a);
+    const scoreB = this.score(b);
     return (
-      this.loadRound(a) - this.loadRound(b) || this.score(a) - this.score(b)
+      categoryRank(scoreA) - categoryRank(scoreB) ||
+      this.loadRound(a) - this.loadRound(b) ||
+      scoreA - scoreB
     );
   }
 
@@ -316,11 +326,11 @@ export class FragmentSpatialIndex {
   private biasFor(result: { category: Category; distance: number }): number {
     switch (result.category) {
       case "in":
-        return -0.5 * Math.min(Math.max(result.distance / this.dMax, 0), 1);
+        return -0.45 * Math.min(Math.max(result.distance / this.dMax, 0), 1);
       case "unknown":
-        return -0.75;
-      case "out":
         return -1;
+      case "out":
+        return -2;
     }
   }
 }

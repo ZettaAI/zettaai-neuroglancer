@@ -61,7 +61,7 @@ describe("FragmentSpatialIndex", () => {
     expect(index.score("outside:0")).toBe(0);
   });
 
-  it("keeps priorityBias within [-1, 0] and monotone in distance", () => {
+  it("keeps priorityBias within [-2, 0] and monotone in distance", () => {
     const index = new FragmentSpatialIndex();
     index.setFromManifest(
       ["near:0", "far:0", "unknown:0", "outside:0"],
@@ -74,7 +74,7 @@ describe("FragmentSpatialIndex", () => {
     const biasUnknown = index.priorityBias("unknown:0");
     const biasOutside = index.priorityBias("outside:0");
     for (const bias of [biasNear, biasFar, biasUnknown, biasOutside]) {
-      expect(bias).toBeGreaterThanOrEqual(-1);
+      expect(bias).toBeGreaterThanOrEqual(-2);
       expect(bias).toBeLessThanOrEqual(0);
     }
     expect(biasNear).toBeGreaterThan(biasFar);
@@ -94,7 +94,7 @@ describe("FragmentSpatialIndex", () => {
     const sorted = (index: FragmentSpatialIndex) =>
       [...fragments].sort((a, b) => index.compare(a, b));
 
-    it("orders every large piece before every small one, by distance within each", () => {
+    it("orders every large visible piece before every small visible one, by distance within each", () => {
       const index = new FragmentSpatialIndex();
       index.setFromManifest(fragments, centers, radii, [
         SMALL_PIECE_VOXELS - 1,
@@ -111,7 +111,7 @@ describe("FragmentSpatialIndex", () => {
       ]);
     });
 
-    it("puts every small piece's priorityBias below every large piece's", () => {
+    it("puts every small visible piece's priorityBias below every large visible piece's", () => {
       const index = new FragmentSpatialIndex();
       index.setFromManifest(fragments, centers, radii, [1, 1000, 1, 1000]);
       index.updateHint(makeHint());
@@ -124,8 +124,40 @@ describe("FragmentSpatialIndex", () => {
       expect(Math.max(...small)).toBeLessThan(Math.min(...large));
       expect(small[0]).toBeGreaterThan(small[1]);
       for (const bias of small) {
-        expect(bias).toBeGreaterThanOrEqual(-2);
-        expect(bias).toBeLessThanOrEqual(-1);
+        expect(bias).toBeGreaterThanOrEqual(-1);
+        expect(bias).toBeLessThanOrEqual(-0.5);
+      }
+    });
+
+    it("loads a visible small piece before an unknown or off-screen large one", () => {
+      const index = new FragmentSpatialIndex();
+      const ids = [
+        "outside-large:0",
+        "unknown-small:0",
+        "visible-small:0",
+        "unknown-large:0",
+        "outside-small:0",
+        "visible-large:0",
+      ];
+      index.setFromManifest(
+        ids,
+        [5000, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 6000, 0, 0, 50, 0, 0],
+        [1, -1, 5, -1, 1, 5],
+        [1000, 1, 1, 1000, 1, 1000],
+      );
+      index.updateHint(makeHint());
+      const expected = [
+        "visible-large:0",
+        "visible-small:0",
+        "unknown-large:0",
+        "unknown-small:0",
+        "outside-large:0",
+        "outside-small:0",
+      ];
+      expect([...ids].sort((a, b) => index.compare(a, b))).toEqual(expected);
+      const biases = expected.map((id) => index.priorityBias(id));
+      for (let i = 1; i < biases.length; ++i) {
+        expect(biases[i]).toBeLessThan(biases[i - 1]);
       }
     });
 
@@ -166,7 +198,7 @@ describe("FragmentSpatialIndex", () => {
         [1, 1000],
       );
       expect(index.compare("large:0", "small:0")).toBeLessThan(0);
-      expect(index.priorityBias("small:0")).toBe(-1);
+      expect(index.priorityBias("small:0")).toBe(-0.5);
       expect(index.priorityBias("large:0")).toBe(0);
     });
 
@@ -208,7 +240,7 @@ describe("FragmentSpatialIndex", () => {
     index.updateHint(makeHint());
     expect(index.compare("never-seen:0", "unknown:0")).toBe(0);
     expect(index.priorityBias("never-seen:0")).toBe(0);
-    expect(index.priorityBias("unknown:0")).toBe(-0.75);
+    expect(index.priorityBias("unknown:0")).toBe(-1);
   });
 
   it("updateHint returns true when the hint is set or cleared and false when it is value-identical", () => {
