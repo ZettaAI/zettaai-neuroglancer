@@ -38,6 +38,7 @@ import type {
   InlineSegmentProperty,
   PreprocessedSegmentPropertyMap,
 } from "#src/segmentation_display_state/property_map.js";
+import type { GroupGraphView } from "#src/segmentation_graph/graph_view.js";
 import { SharedWatchableValue } from "#src/shared_watchable_value.js";
 import type { TrackableAlphaValue } from "#src/trackable_alpha.js";
 import type {
@@ -181,6 +182,8 @@ export interface SegmentationGroupState extends VisibleSegmentsState {
   segmentPropertyMap: WatchableValueInterface<
     PreprocessedSegmentPropertyMap | undefined
   >;
+  /** Zetta (TM-485): the graph view all layers of the group show. */
+  graphView: GroupGraphView;
 }
 
 export interface SegmentationColorGroupState {

@@ -1712,7 +1712,24 @@ class GraphConnection extends SegmentationGraphSourceConnection {
     }
   }
 
+  /**
+   * Zetta (TM-485): why the graph cannot be edited now, if it cannot. Edits
+   * have no time of their own: one made while a past time is shown would
+   * change the LIVE graph. The tools check only when they are opened, so ask
+   * right before each request.
+   */
+  private editRefusal(): string | undefined {
+    return this.segmentsState.timestamp.value === undefined
+      ? undefined
+      : "Editing is not available at a past time: it would change the live graph. Clear the time first.";
+  }
+
   async submitMulticut(annotationToNanometers: Float64Array): Promise<boolean> {
+    const refusal = this.editRefusal();
+    if (refusal !== undefined) {
+      StatusMessage.showTemporaryMessage(refusal, 5000);
+      return false;
+    }
     const {
       state: { multicutState },
     } = this;
@@ -1775,6 +1792,9 @@ class GraphConnection extends SegmentationGraphSourceConnection {
     submission.error = undefined;
     for (let i = 1; i <= attempts; i++) {
       try {
+        // Here, not once: a retry can come after a time was chosen.
+        const refusal = this.editRefusal();
+        if (refusal !== undefined) throw new Error(refusal);
         const newRoot = await this.graph.graphServer.mergeSegments(
           selectionInNanometers(submission.sink, annotationToNanometers),
           selectionInNanometers(submission.source!, annotationToNanometers),

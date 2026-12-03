@@ -30,8 +30,10 @@
 import "#src/datasource/calcada/calcada.css";
 import { isSessionLayer } from "#src/editing/adapters/session_layer_structure_lock.js";
 import { mountComponent } from "#src/editing/ui/interop/react/component_mount.js";
+import { pipelineUrlJoin } from "#src/kvstore/url.js";
 import {
   canChooseVersionTime,
+  hasVersionTimeInUrl,
   versionedKvStoreUrlOf,
 } from "#src/kvstore/versioned/url.js";
 import { VersionedKvStore } from "#src/kvstore/versioned/versioned_kvstore.js";
@@ -126,14 +128,24 @@ export type VersionHistoryStatus =
   | "no-permission"
   | "unknown";
 
-function layerVersionedStore(layer: UserLayer): VersionedKvStore | undefined {
-  const kvStoreUrl = earliestTimeSourceOf(layer);
+/** A data source's `info` file, in a bucket with object versions. */
+interface VersionedInfo {
+  store: VersionedKvStore;
+  key: string;
+}
+
+function versionedInfoOf(
+  layer: UserLayer,
+  kvStoreUrl: string | undefined,
+): VersionedInfo | undefined {
   if (kvStoreUrl === undefined) return undefined;
   const { kvStoreContext } =
     layer.manager.dataSourceProviderRegistry.sharedKvStoreContext;
   try {
-    const { store } = kvStoreContext.getKvStore(kvStoreUrl);
-    return store instanceof VersionedKvStore ? store : undefined;
+    const { store, path } = kvStoreContext.getKvStore(
+      pipelineUrlJoin(kvStoreUrl, "info"),
+    );
+    return store instanceof VersionedKvStore ? { store, key: path } : undefined;
   } catch {
     // An unusable URL is reported by the data source itself; the history
     // block just shows the picker.
@@ -148,15 +160,50 @@ function layerVersionedStore(layer: UserLayer): VersionedKvStore | undefined {
  * the layer's other objects are never listed up front, since a large layer
  * can hold millions of them.
  */
-async function getLayerHistory(
-  store: VersionedKvStore,
-): Promise<{ status: VersionHistoryStatus; earliestTime: number }> {
-  const earliest = await store.earliestVersionTime("info", {});
+async function getInfoHistory({ store, key }: VersionedInfo): Promise<{
+  status: VersionHistoryStatus;
+  earliestTime: number;
+}> {
+  const earliest = await store.earliestVersionTime(key, {});
   if (earliest === "no-permission") {
     return { status: "no-permission", earliestTime: 0 };
   }
   if (earliest === undefined) return { status: "unknown", earliestTime: 0 };
   return { status: "available", earliestTime: earliest };
+}
+
+async function hasAvailableHistory(
+  layer: UserLayer,
+  url: string,
+): Promise<boolean> {
+  const info = versionedInfoOf(layer, versionedKvStoreUrlOf(url));
+  if (info === undefined) return false;
+  try {
+    return (await getInfoHistory(info)).status === "available";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when everything the layer reads can be viewed at one chosen time: each
+ * source is in a GCS/S3 bucket whose file versions we may list, or each has a
+ * time in its url. A layer with only some times in its urls would mix times.
+ * Data saved in the layer itself does not count. The check lists the versions
+ * of each source's `info` file only.
+ */
+export async function canViewLayerAtVersionTime(
+  layer: UserLayer,
+): Promise<boolean> {
+  const urls = layer.dataSources
+    .map((dataSource) => dataSource.spec.url)
+    .filter((url) => url.length > 0 && !url.startsWith("local://"));
+  if (urls.length === 0) return false;
+  if (urls.some(hasVersionTimeInUrl)) return urls.every(hasVersionTimeInUrl);
+  const available = await Promise.all(
+    urls.map((url) => hasAvailableHistory(layer, url)),
+  );
+  return available.every(Boolean);
 }
 
 /**
@@ -189,8 +236,8 @@ export function makeVersionTimeState(layer: UserLayer, context: RefCounted) {
     earliestTimeSource = source;
     earliestTime = 0;
     timestampLimit.value = 0;
-    const store = layerVersionedStore(layer);
-    if (store === undefined) {
+    const info = versionedInfoOf(layer, source);
+    if (info === undefined) {
       // Nothing can be listed: no request to wait for.
       historyStatus.value = "unknown";
       return;
@@ -198,7 +245,7 @@ export function makeVersionTimeState(layer: UserLayer, context: RefCounted) {
     historyStatus.value = "checking";
     const isCurrent = () =>
       !context.wasDisposed && earliestTimeSource === source;
-    getLayerHistory(store).then(
+    getInfoHistory(info).then(
       (history) => {
         if (!isCurrent()) return;
         historyStatus.value = history.status;

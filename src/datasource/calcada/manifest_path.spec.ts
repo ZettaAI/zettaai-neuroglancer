@@ -12,4 +12,9 @@ describe("buildManifestPath", () => {
       "/manifest/123:0?verify=1&prepend_seg_ids=1&branch_id=7",
     );
   });
+  it("appends a past time in seconds, to the millisecond", () => {
+    expect(buildManifestPath(123n, 0, 7, 1796048330636)).toBe(
+      "/manifest/123:0?verify=1&prepend_seg_ids=1&branch_id=7&timestamp=1796048330.636",
+    );
+  });
 });

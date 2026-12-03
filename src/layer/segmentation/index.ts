@@ -70,11 +70,16 @@ import {
   SegmentSelectionState,
   Uint64MapEntry,
 } from "#src/segmentation_display_state/frontend.js";
+import {
+  graphTimeOfSource,
+  sourceAtGraphTime,
+} from "#src/segmentation_display_state/graph_time_source.js";
 import type {
   PreprocessedSegmentPropertyMap,
   SegmentPropertyMap,
 } from "#src/segmentation_display_state/property_map.js";
 import { getPreprocessedSegmentPropertyMap } from "#src/segmentation_display_state/property_map.js";
+import { GroupGraphView } from "#src/segmentation_graph/graph_view.js";
 import { LocalSegmentationGraphSource } from "#src/segmentation_graph/local.js";
 import { VisibleSegmentEquivalencePolicy } from "#src/segmentation_graph/segment_id.js";
 import type {
@@ -349,11 +354,15 @@ export class SegmentationUserLayerGroupState
     this.segmentEquivalences.assignFrom(other.segmentEquivalences);
     this.timestamp.value = other.timestamp.value;
     this.timestampOwner.values = new Set(other.timestampOwner); // TODO this won't trigger changed properly
+    // Zetta (TM-485): `segmentEquivalences` was replaced above.
+    this.graphView.noteLutReset();
   }
 
   localGraph = new LocalSegmentationGraphSource();
   visibleSegments: Uint64Set;
   timestamp = new TrackableValue<number | undefined>(undefined, (x) => x);
+  /** Zetta (TM-485): not saved; only `timestamp` is. */
+  graphView = new GroupGraphView(this.timestamp);
   timestampOwner = new WatchableSet<string>();
   selectedSegments = this.registerDisposer(new Uint64OrderedSet());
 
@@ -792,6 +801,16 @@ export class SegmentationUserLayer extends Base {
     this.displayState.linkedSegmentationGroup.changed.add(() =>
       this.updateDataSubsourceActivations(),
     );
+    // Zetta (TM-485): meshes are read at the group's graph time.
+    this.registerDisposer(
+      registerNestedSync((context, group) => {
+        context.registerDisposer(
+          group.timestamp.changed.add(() =>
+            this.updateDataSubsourceActivations(),
+          ),
+        );
+      }, this.displayState.segmentationGroupState),
+    );
     this.tabs.add("rendering", {
       label: "Render",
       order: -100,
@@ -920,11 +939,16 @@ export class SegmentationUserLayer extends Base {
         );
       } else if (mesh !== undefined) {
         const versionTime = this.versionTime.value;
+        const graphTime = graphTimeOfSource(
+          mesh,
+          this.displayState.segmentationGroupState.value.timestamp.value,
+        );
         loadedSubsource.activate(
           (refCounted) => {
-            // Zetta (TM-521): read at the layer's chosen version time.
+            // Zetta: read at the group's graph time (TM-485), or at the
+            // layer's chosen version time (TM-521).
             const meshAtTime = sourceAtLayerVersionTime(
-              mesh,
+              sourceAtGraphTime(mesh, graphTime, refCounted),
               versionTime,
               refCounted,
             );
@@ -964,6 +988,7 @@ export class SegmentationUserLayer extends Base {
           },
           this.displayState.segmentationGroupState.value,
           versionTime,
+          graphTime,
         );
       } else if (segmentPropertyMap !== undefined) {
         if (!isGroupRoot) {

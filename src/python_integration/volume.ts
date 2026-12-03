@@ -487,6 +487,11 @@ export class VolumeRequestHandler extends RefCounted {
         Float32Array,
         multiscaleSource.rank,
       ),
+      // Zetta (TM-485): read the graph view the layer shows.
+      graphView:
+        userLayer instanceof SegmentationUserLayer
+          ? userLayer.displayState.segmentationGroupState.value.graphView.value
+          : undefined,
     });
 
     const match = findMatchingSource(

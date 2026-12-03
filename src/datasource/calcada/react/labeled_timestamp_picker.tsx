@@ -13,6 +13,7 @@ import type {
   CalcadaGraphSource,
   CalcadaLabeledTimestamp,
 } from "#src/datasource/calcada/frontend.js";
+import { hasExplicitTimestamp } from "#src/datasource/calcada/graph_coordinates.js";
 import { useWatchable } from "#src/editing/ui/interop/react/use_watchable.js";
 import type { WatchableValueInterface } from "#src/trackable_value.js";
 import { WatchableValue } from "#src/trackable_value.js";
@@ -23,6 +24,8 @@ export const LABELED_TIMESTAMP_CONTROL_TITLE =
   "Labeled timestamps for the current branch. Selecting one switches the view to that point in time (read-only).";
 
 const LIVE_VALUE = "";
+// A past time that has no label (or whose label is still loading).
+const UNLABELED_PAST_VALUE = "unlabeled-past";
 
 // Stand-in for layers whose graph isn't a CalcadaGraphSource: the control
 // still renders (with only "— live —") so the layer-control row keeps its
@@ -31,9 +34,14 @@ const NO_LABELS = new WatchableValue<CalcadaLabeledTimestamp[]>([]);
 
 function labelOptions(
   labels: readonly CalcadaLabeledTimestamp[],
+  value: string,
 ): ListboxOption[] {
   return [
     { key: LIVE_VALUE, label: "— live —" },
+    // Offered only while it is what is shown.
+    ...(value === UNLABELED_PAST_VALUE
+      ? [{ key: UNLABELED_PAST_VALUE, label: "— past time —" }]
+      : []),
     ...labels.map((entry) => ({
       key: String(entry.timestampMs),
       label:
@@ -57,12 +65,15 @@ export function CalcadaLabeledTimestampPicker({
 }) {
   const labels = useWatchable(graph?.labeledTimestamps ?? NO_LABELS);
   const currentTimestamp = useWatchable(intermediateTimestamp);
-  const options = labelOptions(labels);
   // Reflect the PENDING value: on a rejected switch the guard snaps
   // intermediateTimestamp back to the committed timestamp, which re-renders
   // this to match reality.
   const match = labels.find((entry) => entry.timestampMs === currentTimestamp);
-  const value = match ? String(match.timestampMs) : LIVE_VALUE;
+  const unlabeledValue = hasExplicitTimestamp({ timestamp: currentTimestamp })
+    ? UNLABELED_PAST_VALUE
+    : LIVE_VALUE;
+  const value = match ? String(match.timestampMs) : unlabeledValue;
+  const options = labelOptions(labels, value);
 
   return (
     <span className="neuroglancer-calcada-labeled-timestamp-select">
@@ -70,6 +81,7 @@ export function CalcadaLabeledTimestampPicker({
         options={options}
         value={value}
         onChange={(key) => {
+          if (key === UNLABELED_PAST_VALUE) return;
           intermediateTimestamp.value =
             key === LIVE_VALUE ? undefined : Number.parseInt(key, 10);
         }}

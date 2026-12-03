@@ -88,6 +88,7 @@ import { ScreenshotHandler } from "#src/python_integration/screenshots.js";
 import { RenderedDataPanel } from "#src/rendered_data_panel.js";
 import { allRenderLayerRoles, RenderLayerRole } from "#src/renderlayer.js";
 import { StatusMessage } from "#src/status.js";
+import { mountFrozenTimeFooter } from "#src/timestamped_share/frozen_time_footer.js";
 import {
   ElementVisibilityFromTrackableBoolean,
   TrackableBoolean,
@@ -1182,6 +1183,19 @@ export class Viewer extends RefCounted implements ViewerState {
       }),
     );
     gridContainer.appendChild(this.sidePanelManager.element);
+
+    {
+      // "Timestamped at: {time}" while any layer shows a past time (TM-485).
+      const footer = document.createElement("div");
+      footer.style.flex = "none";
+      gridContainer.appendChild(footer);
+      mountFrozenTimeFooter(
+        footer,
+        this.layerManager,
+        this.layerManager.specificationChanged,
+        this,
+      );
+    }
 
     this.registerDisposer(
       this.sidePanelManager.registerPanel({
