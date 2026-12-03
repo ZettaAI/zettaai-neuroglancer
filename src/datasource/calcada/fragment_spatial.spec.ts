@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { FragmentSpatialIndex } from "#src/datasource/calcada/fragment_spatial.js";
+import {
+  FragmentSpatialIndex,
+  SMALL_PIECE_VOXELS,
+} from "#src/datasource/calcada/fragment_spatial.js";
 import type { FragmentSpatialHint } from "#src/mesh/backend.js";
 import { getFrustumPlanes, mat4, vec3 } from "#src/util/geom.js";
 
@@ -77,6 +80,102 @@ describe("FragmentSpatialIndex", () => {
     expect(biasNear).toBeGreaterThan(biasFar);
     expect(biasFar).toBeGreaterThan(biasUnknown);
     expect(biasUnknown).toBeGreaterThan(biasOutside);
+  });
+
+  describe("frag_voxel_counts", () => {
+    const fragments = [
+      "near-small:0",
+      "mid-large:0",
+      "far-small:0",
+      "far-large:0",
+    ];
+    const centers = [10, 0, 0, 20, 0, 0, 30, 0, 0, 900, 0, 0];
+    const radii = [5, 5, 5, 5];
+    const sorted = (index: FragmentSpatialIndex) =>
+      [...fragments].sort((a, b) => index.compare(a, b));
+
+    it("orders every large piece before every small one, by distance within each", () => {
+      const index = new FragmentSpatialIndex();
+      index.setFromManifest(fragments, centers, radii, [
+        SMALL_PIECE_VOXELS - 1,
+        SMALL_PIECE_VOXELS,
+        1,
+        100000,
+      ]);
+      index.updateHint(makeHint());
+      expect(sorted(index)).toEqual([
+        "mid-large:0",
+        "far-large:0",
+        "near-small:0",
+        "far-small:0",
+      ]);
+    });
+
+    it("puts every small piece's priorityBias below every large piece's", () => {
+      const index = new FragmentSpatialIndex();
+      index.setFromManifest(fragments, centers, radii, [1, 1000, 1, 1000]);
+      index.updateHint(makeHint());
+      const small = ["near-small:0", "far-small:0"].map((id) =>
+        index.priorityBias(id),
+      );
+      const large = ["mid-large:0", "far-large:0"].map((id) =>
+        index.priorityBias(id),
+      );
+      expect(Math.max(...small)).toBeLessThan(Math.min(...large));
+      expect(small[0]).toBeGreaterThan(small[1]);
+      for (const bias of small) {
+        expect(bias).toBeGreaterThanOrEqual(-2);
+        expect(bias).toBeLessThanOrEqual(-1);
+      }
+    });
+
+    it("treats an unknown (0) voxel count as large", () => {
+      const index = new FragmentSpatialIndex();
+      index.setFromManifest(fragments, centers, radii, [0, 1000, 1, 0]);
+      index.updateHint(makeHint());
+      expect(sorted(index)).toEqual([
+        "near-small:0",
+        "mid-large:0",
+        "far-large:0",
+        "far-small:0",
+      ]);
+      expect(index.loadRound("near-small:0")).toBe(0);
+    });
+
+    it("keeps distance order when the counts are absent", () => {
+      const index = new FragmentSpatialIndex();
+      index.setFromManifest(fragments, centers, radii);
+      index.updateHint(makeHint());
+      expect(sorted(index)).toEqual(fragments);
+      expect(index.priorityBias("near-small:0")).toBeGreaterThan(-1);
+    });
+
+    it("ignores counts whose length disagrees with fragments", () => {
+      const index = new FragmentSpatialIndex();
+      index.setFromManifest(fragments, centers, radii, [1, 1, 1]);
+      index.updateHint(makeHint());
+      expect(sorted(index)).toEqual(fragments);
+    });
+
+    it("applies counts even without spheres or a view", () => {
+      const index = new FragmentSpatialIndex();
+      index.setFromManifest(
+        ["small:0", "large:0"],
+        undefined,
+        undefined,
+        [1, 1000],
+      );
+      expect(index.compare("large:0", "small:0")).toBeLessThan(0);
+      expect(index.priorityBias("small:0")).toBe(-1);
+      expect(index.priorityBias("large:0")).toBe(0);
+    });
+
+    it("lets a later manifest promote a piece back to large", () => {
+      const index = new FragmentSpatialIndex();
+      index.setFromManifest(["piece:0"], undefined, undefined, [1]);
+      index.setFromManifest(["piece:0"], undefined, undefined, [1000]);
+      expect(index.loadRound("piece:0")).toBe(0);
+    });
   });
 
   it("merges spheres across multiple setFromManifest calls instead of replacing them", () => {

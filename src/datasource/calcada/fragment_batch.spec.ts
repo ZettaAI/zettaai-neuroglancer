@@ -7,6 +7,7 @@ import {
   FragmentBatchReader,
   FragmentRecordParser,
 } from "#src/datasource/calcada/fragment_batch.js";
+import { FragmentSpatialIndex } from "#src/datasource/calcada/fragment_spatial.js";
 
 function tick() {
   return new Promise((resolve) => setTimeout(resolve, 1));
@@ -348,6 +349,35 @@ describe("FragmentBatchReader", () => {
     expect(fetchBatch.mock.calls[1][0]).toEqual(
       sorted.filter((_, i) => i % 2 === 1),
     );
+  });
+
+  it("deals small pieces after every large piece in every POST, even when nearer", async () => {
+    const fetchBatch = answeringFetch();
+    const index = new FragmentSpatialIndex();
+    const total = FRAGMENT_BATCH_MIN_SPLIT * 2;
+    const pieceIds = Array.from({ length: total }, (_, i) => `piece-${i}:0`);
+    index.setFromManifest(
+      pieceIds,
+      pieceIds.flatMap((_, i) => [i, 0, 0]),
+      pieceIds.map(() => 1),
+      pieceIds.map((_, i) => (i % 2 === 0 ? 10 : 1000)),
+    );
+    const reader = new FragmentBatchReader(fetchBatch, (a, b) =>
+      index.compare(a, b),
+    );
+    const signal = new AbortController().signal;
+    await Promise.all(pieceIds.map((id) => reader.read(id, signal)));
+    expect(fetchBatch).toHaveBeenCalledTimes(2);
+    for (const [post] of fetchBatch.mock.calls) {
+      const rounds = post.map((id: string) => index.loadRound(id));
+      expect(rounds).toEqual([...rounds].sort((a, b) => a - b));
+      expect(rounds[0]).toBe(0);
+      expect(rounds[rounds.length - 1]).toBe(1);
+    }
+    expect(fetchBatch.mock.calls[0][0].slice(0, 2)).toEqual([
+      "piece-1:0",
+      "piece-5:0",
+    ]);
   });
 
   it("re-sorts pieces from an earlier pooled wave together with a newly enqueued wave at dispatch time", async () => {

@@ -24,6 +24,7 @@ export interface FragmentSphere {
 }
 
 const UNKNOWN_SCORE = Number.MAX_SAFE_INTEGER / 2;
+export const SMALL_PIECE_VOXELS = 500;
 const OUT_OF_VIEW_OFFSET = Number.MAX_SAFE_INTEGER;
 
 export type Resolution = readonly [number, number, number];
@@ -165,6 +166,7 @@ function classify(
  */
 export class FragmentSpatialIndex {
   private spheres = new Map<string, FragmentSphere>();
+  private smallFragments = new Set<string>();
   private hint: FragmentSpatialHint | null = null;
   private resolution: Resolution;
   private scoreCache: Map<string, number> | null = null;
@@ -184,7 +186,18 @@ export class FragmentSpatialIndex {
     fragments: string[],
     centers: number[] | undefined,
     radii: number[] | undefined,
+    voxelCounts?: number[],
   ): void {
+    if (Array.isArray(voxelCounts) && voxelCounts.length === fragments.length) {
+      for (let i = 0; i < fragments.length; ++i) {
+        const count = Number(voxelCounts[i]);
+        if (count > 0 && count < SMALL_PIECE_VOXELS) {
+          this.smallFragments.add(fragments[i]);
+        } else {
+          this.smallFragments.delete(fragments[i]);
+        }
+      }
+    }
     if (!Array.isArray(centers) || !Array.isArray(radii)) return;
     if (
       centers.length !== 3 * fragments.length ||
@@ -215,6 +228,10 @@ export class FragmentSpatialIndex {
     return true;
   }
 
+  loadRound(fragmentId: string): number {
+    return this.smallFragments.has(fragmentId) ? 1 : 0;
+  }
+
   score(fragmentId: string): number {
     this.ensureCache();
     return this.scoreCache!.get(fragmentId) ?? this.fill(fragmentId).score;
@@ -222,11 +239,14 @@ export class FragmentSpatialIndex {
 
   priorityBias(fragmentId: string): number {
     this.ensureCache();
-    return this.biasCache!.get(fragmentId) ?? this.fill(fragmentId).bias;
+    const bias = this.biasCache!.get(fragmentId) ?? this.fill(fragmentId).bias;
+    return bias - this.loadRound(fragmentId);
   }
 
   compare(a: string, b: string): number {
-    return this.score(a) - this.score(b);
+    return (
+      this.loadRound(a) - this.loadRound(b) || this.score(a) - this.score(b)
+    );
   }
 
   private invalidate() {

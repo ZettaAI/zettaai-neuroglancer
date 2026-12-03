@@ -341,11 +341,11 @@ export class CalcadaMeshSource extends WithParameters(
     this.sharedKvStoreContext.kvStoreContext,
     this.parameters.manifestUrl,
   );
-  // Scores pieces by proximity to the current view so the batch pool and
-  // fragment chunk priorities favor near, on-screen pieces first. Piece
-  // centers arrive in nm; meshModelResolution converts them into the mesh's
-  // own voxel model space (falls back to treating nm as model units when
-  // absent).
+  // Scores pieces by size, then proximity to the current view, so the batch
+  // pool and fragment chunk priorities favor large, near, on-screen pieces
+  // first. Piece centers arrive in nm; meshModelResolution converts them into
+  // the mesh's own voxel model space (falls back to treating nm as model units
+  // when absent).
   spatialIndex = new FragmentSpatialIndex(this.parameters.meshModelResolution);
 
   // Streaming batch reader, the only way mesh fragments are read: coalesces
@@ -409,6 +409,7 @@ export class CalcadaMeshSource extends WithParameters(
             fragments,
             response?.frag_centers,
             response?.frag_radii,
+            response?.frag_voxel_counts,
           );
         }
       })
@@ -497,6 +498,7 @@ export class CalcadaMeshSource extends WithParameters(
         fragments,
         response?.frag_centers,
         response?.frag_radii,
+        response?.frag_voxel_counts,
       );
     }
     const chunkIdentifier = manifestPath;
