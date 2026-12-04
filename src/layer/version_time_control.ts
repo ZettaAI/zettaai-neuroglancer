@@ -30,10 +30,10 @@
 import "#src/datasource/calcada/calcada.css";
 import { isSessionLayer } from "#src/editing/adapters/session_layer_structure_lock.js";
 import { mountComponent } from "#src/editing/ui/interop/react/component_mount.js";
-import { groupChangeMoments } from "#src/kvstore/versioned/change_moments.js";
-import type { ObjectChangesPage } from "#src/kvstore/versioned/object_version_store.js";
+import { pipelineUrlJoin } from "#src/kvstore/url.js";
 import {
   canChooseVersionTime,
+  hasVersionTimeInUrl,
   versionedKvStoreUrlOf,
 } from "#src/kvstore/versioned/url.js";
 import { VersionedKvStore } from "#src/kvstore/versioned/versioned_kvstore.js";
@@ -118,16 +118,6 @@ function earliestTimeSourceOf(layer: UserLayer): string | undefined {
 }
 
 /**
- * Earliest time the layer's `info` file existed, so the picker cannot select
- * a time before the layer had any data. `0` (no limit) when unknown.
- */
-async function getEarliestLayerTime(layer: UserLayer): Promise<number> {
-  const store = layerVersionedStore(layer);
-  if (store === undefined) return 0;
-  return (await store.earliestVersionTime("info", {})) ?? 0;
-}
-
-/**
  * What the layer's bucket can show for past times. `"checking"` until known;
  * `"unknown"` when the check failed for another reason (the picker then
  * works as usual and reading reports any error).
@@ -135,160 +125,85 @@ async function getEarliestLayerTime(layer: UserLayer): Promise<number> {
 export type VersionHistoryStatus =
   | "checking"
   | "available"
-  | "none-found"
   | "no-permission"
   | "unknown";
 
-/** Change moments of the layer found so far (see `groupChangeMoments`). */
-export interface VersionMoments {
-  /** Earlier versions to pick from, newest first; the latest data excluded. */
-  moments: number[];
-  /** When the latest data was written, once every object was listed. */
-  latestChange: number | undefined;
-  /** Every object under the layer was listed: `moments` is the full history. */
-  complete: boolean;
-  /** A listing page is being read. */
-  loading: boolean;
-  /** At least one listing page was read, so `complete` is known. */
-  read: boolean;
+/** A data source's `info` file, in a bucket with object versions. */
+interface VersionedInfo {
+  store: VersionedKvStore;
+  key: string;
 }
 
-const NO_MOMENTS: VersionMoments = {
-  moments: [],
-  latestChange: undefined,
-  complete: false,
-  loading: false,
-  read: false,
-};
-
-/** Listing pages read per "Search more files" click (1000 versions each). */
-export const MORE_CHANGES_PAGES = 5;
-
-function layerVersionedStore(layer: UserLayer): VersionedKvStore | undefined {
-  const kvStoreUrl = earliestTimeSourceOf(layer);
+function versionedInfoOf(
+  layer: UserLayer,
+  kvStoreUrl: string | undefined,
+): VersionedInfo | undefined {
   if (kvStoreUrl === undefined) return undefined;
   const { kvStoreContext } =
     layer.manager.dataSourceProviderRegistry.sharedKvStoreContext;
   try {
-    const { store } = kvStoreContext.getKvStore(kvStoreUrl);
-    return store instanceof VersionedKvStore ? store : undefined;
+    const { store, path } = kvStoreContext.getKvStore(
+      pipelineUrlJoin(kvStoreUrl, "info"),
+    );
+    return store instanceof VersionedKvStore ? { store, key: path } : undefined;
   } catch {
     // An unusable URL is reported by the data source itself; the history
-    // block just has nothing to list.
+    // block just shows the picker.
     return undefined;
   }
 }
 
 /**
- * Lists the layer's changes page by page and keeps `historyStatus` and
- * `versionMoments` up to date. The first page is the same single request
- * that tells whether the bucket has history, so the moments cost nothing
- * extra for layers up to 1000 stored versions.
+ * Whether the bucket lets us list versions, and the earliest time the
+ * layer's `info` file existed (so the picker cannot select a time before the
+ * layer had any data; `0` = no limit). One version listing of `info` only:
+ * the layer's other objects are never listed up front, since a large layer
+ * can hold millions of them.
  */
-class LayerChangesListing {
-  private changeTimes: number[] = [];
-  private cursor: string | undefined;
-  private hasEarlierVersion = false;
-  private complete = false;
-  /** Listing pages read so far. */
-  private pagesRead = 0;
-  private reading = false;
-
-  constructor(
-    private store: VersionedKvStore | undefined,
-    private isCurrent: () => boolean,
-    private historyStatus: WatchableValue<VersionHistoryStatus>,
-    private versionMoments: WatchableValue<VersionMoments>,
-  ) {}
-
-  /** Reads `pages` more listing pages and shows each as it arrives. */
-  async readPages(pages: number) {
-    const { store } = this;
-    if (store === undefined) {
-      this.historyStatus.value = "unknown";
-      return;
-    }
-    if (this.reading) return;
-    this.reading = true;
-    this.publish(true);
-    try {
-      for (let page = 0; page < pages && !this.complete; ++page) {
-        const result = await store.listChanges(this.cursor, {});
-        if (!this.isCurrent()) return;
-        if (result === "no-permission") {
-          this.historyStatus.value = "no-permission";
-          return;
-        }
-        this.addPage(result);
-        this.publish(!this.complete && page + 1 < pages);
-      }
-    } catch {
-      if (this.isCurrent() && this.historyStatus.value === "checking") {
-        this.historyStatus.value = "unknown";
-      }
-    } finally {
-      this.reading = false;
-      if (this.isCurrent()) this.publish(false);
-    }
+async function getInfoHistory({ store, key }: VersionedInfo): Promise<{
+  status: VersionHistoryStatus;
+  earliestTime: number;
+}> {
+  const earliest = await store.earliestVersionTime(key, {});
+  if (earliest === "no-permission") {
+    return { status: "no-permission", earliestTime: 0 };
   }
+  if (earliest === undefined) return { status: "unknown", earliestTime: 0 };
+  return { status: "available", earliestTime: earliest };
+}
 
-  /**
-   * Reads the listing again from the start, as far as it was read before, to
-   * pick up changes saved since (one request for a layer with up to 1000
-   * stored versions). The shown list stays until the new one is complete.
-   */
-  async refresh() {
-    const { store } = this;
-    if (store === undefined || this.reading || this.pagesRead === 0) return;
-    this.reading = true;
-    const pages = this.pagesRead;
-    const fresh = new LayerChangesListing(
-      store,
-      this.isCurrent,
-      this.historyStatus,
-      this.versionMoments,
-    );
-    try {
-      for (let page = 0; page < pages && !fresh.complete; ++page) {
-        const result = await store.listChanges(fresh.cursor, {});
-        if (!this.isCurrent() || result === "no-permission") return;
-        fresh.addPage(result);
-      }
-      this.changeTimes = fresh.changeTimes;
-      this.cursor = fresh.cursor;
-      this.hasEarlierVersion = fresh.hasEarlierVersion;
-      this.complete = fresh.complete;
-      this.pagesRead = fresh.pagesRead;
-    } catch {
-      // Keep the list already shown; the next open tries again.
-    } finally {
-      this.reading = false;
-      if (this.isCurrent()) this.publish(false);
-    }
+async function hasAvailableHistory(
+  layer: UserLayer,
+  url: string,
+): Promise<boolean> {
+  const info = versionedInfoOf(layer, versionedKvStoreUrlOf(url));
+  if (info === undefined) return false;
+  try {
+    return (await getInfoHistory(info)).status === "available";
+  } catch {
+    return false;
   }
+}
 
-  private addPage(result: ObjectChangesPage) {
-    this.changeTimes.push(...result.changeTimes);
-    this.hasEarlierVersion ||= result.hasEarlierVersion;
-    this.cursor = result.nextCursor;
-    this.complete = result.nextCursor === undefined;
-    ++this.pagesRead;
-    this.historyStatus.value = this.hasEarlierVersion
-      ? "available"
-      : "none-found";
-  }
-
-  private publish(loading: boolean) {
-    const all = groupChangeMoments(this.changeTimes);
-    // With every object listed the newest moment is the latest data itself.
-    this.versionMoments.value = {
-      moments: this.complete ? all.slice(1) : all,
-      latestChange: this.complete ? all[0] : undefined,
-      complete: this.complete,
-      loading,
-      read: this.pagesRead > 0,
-    };
-  }
+/**
+ * True when everything the layer reads can be viewed at one chosen time: each
+ * source is in a GCS/S3 bucket whose file versions we may list, or each has a
+ * time in its url. A layer with only some times in its urls would mix times.
+ * Data saved in the layer itself does not count. The check lists the versions
+ * of each source's `info` file only.
+ */
+export async function canViewLayerAtVersionTime(
+  layer: UserLayer,
+): Promise<boolean> {
+  const urls = layer.dataSources
+    .map((dataSource) => dataSource.spec.url)
+    .filter((url) => url.length > 0 && !url.startsWith("local://"));
+  if (urls.length === 0) return false;
+  if (urls.some(hasVersionTimeInUrl)) return urls.every(hasVersionTimeInUrl);
+  const available = await Promise.all(
+    urls.map((url) => hasAvailableHistory(layer, url)),
+  );
+  return available.every(Boolean);
 }
 
 /**
@@ -309,8 +224,6 @@ export function makeVersionTimeState(layer: UserLayer, context: RefCounted) {
   // clamps each keystroke to it, see `startOfLocalDay`).
   const timestampLimit = new WatchableValue<number>(0);
   const historyStatus = new WatchableValue<VersionHistoryStatus>("checking");
-  const versionMoments = new WatchableValue<VersionMoments>(NO_MOMENTS);
-  let changesListing: LayerChangesListing | undefined;
   // Exact time the layer appeared; an applied time is clamped to it.
   let earliestTime = 0;
   let typing = false;
@@ -323,25 +236,26 @@ export function makeVersionTimeState(layer: UserLayer, context: RefCounted) {
     earliestTimeSource = source;
     earliestTime = 0;
     timestampLimit.value = 0;
+    const info = versionedInfoOf(layer, source);
+    if (info === undefined) {
+      // Nothing can be listed: no request to wait for.
+      historyStatus.value = "unknown";
+      return;
+    }
     historyStatus.value = "checking";
-    versionMoments.value = NO_MOMENTS;
-    changesListing = new LayerChangesListing(
-      layerVersionedStore(layer),
-      () => !context.wasDisposed && earliestTimeSource === source,
-      historyStatus,
-      versionMoments,
-    );
-    void changesListing.readPages(1);
-    getEarliestLayerTime(layer).then(
-      (time) => {
-        if (!context.wasDisposed && earliestTimeSource === source) {
-          earliestTime = time;
-          timestampLimit.value = startOfLocalDay(time);
-        }
+    const isCurrent = () =>
+      !context.wasDisposed && earliestTimeSource === source;
+    getInfoHistory(info).then(
+      (history) => {
+        if (!isCurrent()) return;
+        historyStatus.value = history.status;
+        earliestTime = history.earliestTime;
+        timestampLimit.value = startOfLocalDay(history.earliestTime);
       },
       () => {
-        // Missing list permission or history is reported by the data source;
-        // the picker just stays without a lower limit.
+        // Errors reading the layer are reported by the data source; the
+        // picker just stays without a lower limit.
+        if (isCurrent()) historyStatus.value = "unknown";
       },
     );
   };
@@ -404,20 +318,6 @@ export function makeVersionTimeState(layer: UserLayer, context: RefCounted) {
     intermediateTimestamp,
     timestampLimit,
     historyStatus,
-    versionMoments,
-    /** Show the layer at `time` (`undefined` = latest data) right away. */
-    chooseTime: (time: number | undefined) => {
-      typing = false;
-      intermediateTimestamp.value = time;
-    },
-    /** Re-read the version list for changes saved since it was read. */
-    refreshChanges: () => {
-      void changesListing?.refresh();
-    },
-    /** Read further listing pages to find older changes of a large layer. */
-    searchMoreChanges: () => {
-      void changesListing?.readPages(MORE_CHANGES_PAGES);
-    },
     /** The time field got focus: hold typed changes until applied. */
     startTyping: () => {
       typing = true;

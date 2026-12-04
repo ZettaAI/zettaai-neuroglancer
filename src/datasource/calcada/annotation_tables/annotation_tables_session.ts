@@ -99,6 +99,7 @@ export const TABLE_UNLISTED_NOTE = "Not in the current table list";
 export const PLACE_ONE_TABLE_NOTE = "Select exactly one table to add to it";
 export const PLACE_NO_WRITE_NOTE = "You cannot write to this table";
 export const PLACE_PAST_NOTE = "Adding is off while viewing a past state";
+export const WRITE_PAST_NOTE = "A past state is for viewing only";
 export const PLACE_ON_MAIN_NOTE = "Adding is off on main: switch to a branch";
 export const TABLES_ON_MAIN_NOTE =
   "Tables can be viewed on main, but rows are added and changed only on a branch and reach main when it merges. Switch to a branch, or create one, with the Branch control.";
@@ -994,6 +995,16 @@ export class CalcadaAnnotationTablesSession extends RefCounted {
   }
 
   /**
+   * The panel is read-only at a past time; this also stops a write that was
+   * started before the time was chosen. Ask right before each one (TM-485).
+   */
+  private assertViewIsLive() {
+    if (hasExplicitTimestamp(this.currentCoordinates())) {
+      throw new Error(WRITE_PAST_NOTE);
+    }
+  }
+
+  /**
    * Server first; then the row leaves every cached scope of the table. Answers
    * for the table still on their way may hold it, so they are retired and
    * asked again.
@@ -1002,6 +1013,7 @@ export class CalcadaAnnotationTablesSession extends RefCounted {
     const { fetchOkImpl, baseUrl } = this.connection.httpSource;
     const rowId = annotationRowId(name, annotation.id);
     try {
+      this.assertViewIsLive();
       await deleteAnnotationRows(
         fetchOkImpl,
         baseUrl,
@@ -1094,6 +1106,7 @@ export class CalcadaAnnotationTablesSession extends RefCounted {
   ) {
     const { fetchOkImpl, baseUrl } = this.connection.httpSource;
     const coords = this.coords;
+    this.assertViewIsLive();
     await updateAnnotationRow(
       fetchOkImpl,
       baseUrl,
@@ -1117,6 +1130,7 @@ export class CalcadaAnnotationTablesSession extends RefCounted {
     let rowId: bigint;
     try {
       if (info === undefined) throw new Error(TABLE_UNLISTED_NOTE);
+      this.assertViewIsLive();
       rowId = await createAnnotationRow(
         fetchOkImpl,
         baseUrl,

@@ -390,6 +390,73 @@ describe("CalcadaBranchPicker new-branch form", () => {
     });
   }
 
+  describe("at a past time", () => {
+    function mountAt(time: number | undefined) {
+      const harness = makeHarness();
+      const createBranch = vi.spyOn(harness.graph, "createBranch");
+      const timestamp = new WatchableValue<number | undefined>(time);
+      act(() => {
+        root.render(
+          createElement(CalcadaBranchPicker, {
+            graph: harness.graph,
+            branchId: harness.branchId,
+            timestamp,
+          }),
+        );
+      });
+      return { createBranch, timestamp };
+    }
+
+    it("the form cannot be opened, and says why", () => {
+      mountAt(1000);
+      expect(toggleButton().disabled).toBe(true);
+      expect(toggleButton().parentElement!.title).toContain("past time");
+      openForm();
+      expect(form().style.display).toBe("none");
+    });
+
+    it("an open form closes, keeps its name and returns on live data", () => {
+      const { timestamp } = mountAt(undefined);
+      openForm();
+      const name = form().querySelector<HTMLInputElement>(
+        'input[name="branch_name"]',
+      )!;
+      typeQuery(name, "kept");
+      act(() => {
+        timestamp.value = 1000;
+      });
+      expect(form().style.display).toBe("none");
+      act(() => {
+        timestamp.value = undefined;
+      });
+      expect(toggleButton().disabled).toBe(false);
+      expect(form().style.display).toBe("");
+      expect(name.value).toBe("kept");
+    });
+
+    it("a submit in the same moment sends nothing", async () => {
+      const { createBranch, timestamp } = mountAt(undefined);
+      openForm();
+      typeQuery(
+        form().querySelector<HTMLInputElement>('input[name="branch_name"]')!,
+        "late",
+      );
+      await act(async () => {
+        // Before the form is drawn again.
+        timestamp.value = 1000;
+        createButton().click();
+      });
+      expect(createBranch).not.toHaveBeenCalled();
+    });
+
+    it("on live data the branch is created", async () => {
+      const { createBranch } = mountAt(undefined);
+      openForm();
+      await submitName("live");
+      expect(createBranch).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("swaps the toggle's plus for a minus while the form is open", () => {
     mount(makeHarness());
     expect(toggleButton().querySelector(".lucide-plus")).not.toBeNull();

@@ -34,6 +34,7 @@ import {
   registerLayerBarDropHandlers,
   registerLayerDragHandlers,
 } from "#src/ui/layer_drag_and_drop.js";
+import { makeLayerVersionTimeIcon } from "#src/ui/layer_version_time_icon.js";
 import { animationFrameDebounce } from "#src/util/animation_frame_debounce.js";
 import {
   createSteppedCssGradient,
@@ -226,6 +227,8 @@ class LayerWidget extends RefCounted {
     listenForColorChange();
 
     element.appendChild(positionWidget.element);
+    // Zetta (TM-485): the clock of a past bucket version.
+    element.appendChild(makeLayerVersionTimeIcon(layer, this));
     positionWidget.element.addEventListener("click", (event: MouseEvent) => {
       event.stopPropagation();
     });

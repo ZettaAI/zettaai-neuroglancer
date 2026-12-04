@@ -24,8 +24,10 @@ import {
   watchBranchUntilActive,
 } from "#src/datasource/calcada/branch_picker_logic.js";
 import type { CalcadaGraphSource } from "#src/datasource/calcada/frontend.js";
+import { hasExplicitTimestamp } from "#src/datasource/calcada/graph_coordinates.js";
 import { useWatchable } from "#src/editing/ui/interop/react/use_watchable.js";
 import type { WatchableValueInterface } from "#src/trackable_value.js";
+import { WatchableValue } from "#src/trackable_value.js";
 import type { ListboxOption } from "#src/widget/listbox_dropdown.js";
 import {
   CONTROL_SIZE_CLASS,
@@ -76,6 +78,11 @@ function BranchSelect({
   );
 }
 
+const ALWAYS_LIVE = new WatchableValue<number | undefined>(undefined);
+
+const NEW_BRANCH_PAST_NOTE =
+  "A past time is for viewing only: clear the time to create a branch";
+
 /**
  * The Calcada "Branch" layer control: a searchable branch dropdown plus the
  * inline "+ New branch" form and the "Open diff" link.
@@ -83,11 +90,17 @@ function BranchSelect({
 export function CalcadaBranchPicker({
   graph,
   branchId,
+  timestamp = ALWAYS_LIVE,
 }: {
   graph: CalcadaGraphSource | undefined;
   branchId: WatchableValueInterface<number>;
+  /** The time the layer is viewed at; no branch is created at a past one. */
+  timestamp?: WatchableValueInterface<number | undefined>;
 }) {
   const selectedId = useWatchable(branchId);
+  const atPastTime = hasExplicitTimestamp({
+    timestamp: useWatchable(timestamp),
+  });
   const branches = useWatchable(graph?.branches ?? NO_BRANCHES);
 
   const [formOpen, setFormOpen] = useState(false);
@@ -204,6 +217,11 @@ export function CalcadaBranchPicker({
       const resolvedParentId = Number.isFinite(parsedParentId)
         ? parsedParentId
         : defaultParentForNewBranch(graph);
+      // Read now: the form may not have been drawn since the time was chosen.
+      if (hasExplicitTimestamp({ timestamp: timestamp.value })) {
+        setCreateError(NEW_BRANCH_PAST_NOTE);
+        return;
+      }
       let response: Response;
       try {
         response = await graph.createBranch(name, resolvedParentId);
@@ -276,12 +294,17 @@ export function CalcadaBranchPicker({
       />
 
       <div className="neuroglancer-calcada-branch-new-group">
-        <div className="neuroglancer-calcada-branch-actions">
+        <div
+          className="neuroglancer-calcada-branch-actions"
+          // Not on the button: a disabled one shows no tooltip.
+          title={atPastTime ? NEW_BRANCH_PAST_NOTE : undefined}
+        >
           <Button
             type="button"
             variant="outline"
             size="sm"
             className="neuroglancer-calcada-branch-new"
+            disabled={atPastTime}
             onClick={toggleForm}
           >
             {formOpen ? <MinusIcon /> : <PlusIcon />}
@@ -309,7 +332,10 @@ export function CalcadaBranchPicker({
 
         <div
           className="neuroglancer-calcada-branch-create-form"
-          style={{ display: formOpen ? undefined : "none" }}
+          style={{
+            // A branch already being copied keeps showing its progress.
+            display: formOpen && (!atPastTime || creating) ? undefined : "none",
+          }}
         >
           <BranchSelect
             options={parentOptions}

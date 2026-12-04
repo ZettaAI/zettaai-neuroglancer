@@ -45,6 +45,7 @@ import {
 } from "#src/datasource/calcada/accepted_candidates_table.js";
 import {
   CalcadaAnnotationTablesSession,
+  errorMessage,
   pinnedSelection,
 } from "#src/datasource/calcada/annotation_tables/annotation_tables_session.js";
 import { CalcadaAnnotationTablesState } from "#src/datasource/calcada/annotation_tables/annotation_tables_state.js";
@@ -67,6 +68,7 @@ import type {
 } from "#src/datasource/calcada/base.js";
 import {
   CALCADA_BULK_LINK_RPC_ID,
+  CALCADA_LUT_VIEW_RPC_ID,
   CALCADA_SKELETON_VERTEX_ATTRIBUTES,
   CHUNKED_GRAPH_LAYER_RPC_ID,
   CHUNKED_GRAPH_RENDER_LAYER_UPDATE_SOURCES_RPC_ID,
@@ -138,6 +140,10 @@ import {
   remainingCount,
   seedPool,
 } from "#src/datasource/calcada/candidate_traversal.js";
+import {
+  currentChunkRefreshNumber,
+  startNextChunkRefresh,
+} from "#src/datasource/calcada/chunk_refresh_number.js";
 import type {
   DebugGraph,
   RootDebugGraph,
@@ -156,6 +162,8 @@ import { FilterPresetsClient } from "#src/datasource/calcada/filter_presets.js";
 import { nanometresPerGlobalUnit } from "#src/datasource/calcada/global_nanometres.js";
 import { appendCoordParams } from "#src/datasource/calcada/graph_coordinates.js";
 import { editTookLabel } from "#src/datasource/calcada/graph_edit_duration.js";
+import type { LutView } from "#src/datasource/calcada/graph_view_match.js";
+import { isLiveView } from "#src/datasource/calcada/graph_view_match.js";
 import { buildManifestPath } from "#src/datasource/calcada/manifest_path.js";
 import { meshModelResolution } from "#src/datasource/calcada/mesh_model_resolution.js";
 import type { PieceSphere } from "#src/datasource/calcada/piece_centers.js";
@@ -205,6 +213,7 @@ import {
   segmentEndsNm,
 } from "#src/datasource/calcada/segment_skeleton_ends.js";
 import { firstShownOverGraph } from "#src/datasource/calcada/shown_graph_layer.js";
+import { buildSkeletonPath } from "#src/datasource/calcada/skeleton_path.js";
 import type { CutLineNm } from "#src/datasource/calcada/split_cuts_table.js";
 import {
   parseCutLinesNm,
@@ -338,6 +347,7 @@ import { RenderLayerRole } from "#src/renderlayer.js";
 import { getObjectKey } from "#src/segmentation_display_state/base.js";
 import type {
   SegmentationDisplayState3D,
+  SegmentationGroupState,
   Uint64MapEntry,
 } from "#src/segmentation_display_state/frontend.js";
 import {
@@ -349,6 +359,8 @@ import {
   SegmentationLayerSharedObject,
   SegmentWidgetFactory,
 } from "#src/segmentation_display_state/frontend.js";
+import { registerSiblingAtGraphTime } from "#src/segmentation_display_state/graph_time_source.js";
+import type { GroupGraphView } from "#src/segmentation_graph/graph_view.js";
 import { VisibleSegmentEquivalencePolicy } from "#src/segmentation_graph/segment_id.js";
 import type {
   ComputedSplit,
@@ -467,6 +479,7 @@ import {
 } from "#src/util/json.js";
 import { KeyboardEventBinder } from "#src/util/keyboard_bindings.js";
 import { MouseEventBinder } from "#src/util/mouse_bindings.js";
+import { getObjectId } from "#src/util/object_id.js";
 import type { ProgressOptions } from "#src/util/progress_listener.js";
 import { ProgressSpan } from "#src/util/progress_listener.js";
 import { formatScaleWithUnitAsString } from "#src/util/si_units.js";
@@ -548,6 +561,15 @@ class CalcadaSkeletonSource extends WithParameters(
 ) {
   private readonly liveBranchId: WatchableValueInterface<number> | undefined;
 
+  // A source follows one live branch, so it is shared only by layers with the
+  // same one, not by every layer whose branch was the same when it loaded.
+  static encodeOptions(options: any) {
+    return {
+      ...super.encodeOptions(options),
+      liveBranchId: getObjectId(options.branchId),
+    };
+  }
+
   constructor(chunkManager: ChunkManager, options: any) {
     super(chunkManager, options);
     this.liveBranchId = options.branchId;
@@ -581,6 +603,15 @@ class CalcadaMeshSource extends WithParameters(
   // datasource, and manifest requests must follow it or they resolve against
   // main and return empty piece lists for branch-only roots.
   private readonly liveBranchId: WatchableValueInterface<number> | undefined;
+
+  // A source follows one live branch, so it is shared only by layers with the
+  // same one, not by every layer whose branch was the same when it loaded.
+  static encodeOptions(options: any) {
+    return {
+      ...super.encodeOptions(options),
+      liveBranchId: getObjectId(options.branchId),
+    };
+  }
 
   constructor(chunkManager: ChunkManager, options: any) {
     super(chunkManager, options);
@@ -782,9 +813,7 @@ class CalcadaMultiscaleVolumeChunkSource extends PrecomputedMultiscaleVolumeChun
   // this ratio the slice view stops requesting /precomputed_rp/ chunks.
   override renderRatioLimit = RENDER_RATIO_LIMIT;
 
-  timestampMs = 0;
   branchId = 0;
-  generation = 0;
 
   constructor(
     sharedKvStoreContext: SharedKvStoreContext,
@@ -797,9 +826,17 @@ class CalcadaMultiscaleVolumeChunkSource extends PrecomputedMultiscaleVolumeChun
 
   // Override to use CalcadaVolumeChunkSource (with LUT trailer handling)
   // pointing to /precomputed_rp/ endpoint.
+  //
+  // The time and LUT revision come from the group of the layer that asks
+  // (TM-485): layers of different groups can share this source. A caller
+  // without a group reads the latest data.
   getSources(volumeSourceOptions: VolumeSourceOptions) {
     const modelResolution = this.info.scales[0].resolution;
     const { rank } = this;
+    const { graphView } = volumeSourceOptions;
+    const timestampMs = graphView?.timestamp ?? 0;
+    const lutRevision = graphView?.lutRevision ?? 0;
+    const generation = currentChunkRefreshNumber();
     // Voxels are always requested from calcada _rp: for main + branch the
     // backend fetches the chunk from _rp, which 302-redirects to the public
     // bucket by default (resolving base vs per-branch overlay server-side),
@@ -856,9 +893,10 @@ class CalcadaMultiscaleVolumeChunkSource extends PrecomputedMultiscaleVolumeChun
                     ),
                     encoding: scaleInfo.encoding as number,
                     sharding: scaleInfo.sharding,
-                    timestampMs: this.timestampMs,
+                    timestampMs,
                     branchId: this.branchId,
-                    generation: this.generation,
+                    generation,
+                    lutRevision,
                   },
                 },
               ),
@@ -1056,6 +1094,18 @@ function getShardedMeshSource(
   } as never);
 }
 
+function getSkeletonSource(
+  sharedKvStoreContext: SharedKvStoreContext,
+  parameters: CalcadaSkeletonSourceParameters,
+  branchId: WatchableValueInterface<number>,
+) {
+  // Cast for branchId, as in getShardedMeshSource.
+  return sharedKvStoreContext.chunkManager.getChunkSource(
+    CalcadaSkeletonSource,
+    { sharedKvStoreContext, parameters, branchId } as never,
+  );
+}
+
 async function getMeshSource(
   sharedKvStoreContext: SharedKvStoreContext,
   url: string,
@@ -1088,8 +1138,20 @@ async function getMeshSource(
     branchId: branchId.value,
     meshModelResolution: meshModelResolution(transform),
   };
+  const source = getShardedMeshSource(
+    sharedKvStoreContext,
+    parameters,
+    branchId,
+  );
+  registerSiblingAtGraphTime(source, (timestampMs) =>
+    getShardedMeshSource(
+      sharedKvStoreContext,
+      { ...parameters, timestampMs },
+      branchId,
+    ),
+  );
   return {
-    source: getShardedMeshSource(sharedKvStoreContext, parameters, branchId),
+    source,
     transform,
     segmentPropertyMap,
   };
@@ -1230,16 +1292,21 @@ async function getVolumeDataSource(
   }
   if (info.skeletons !== undefined) {
     // Served as one stitched skeleton per segment, in nm.
-    const skeletonSource = sharedKvStoreContext.chunkManager.getChunkSource(
-      CalcadaSkeletonSource,
-      {
+    const parameters: CalcadaSkeletonSourceParameters = {
+      url: info.app!.meshingUrl,
+      branchId: state.branchId.value,
+    };
+    const skeletonSource = getSkeletonSource(
+      sharedKvStoreContext,
+      parameters,
+      state.branchId,
+    );
+    registerSiblingAtGraphTime(skeletonSource, (timestampMs) =>
+      getSkeletonSource(
         sharedKvStoreContext,
-        parameters: {
-          url: info.app!.meshingUrl,
-          branchId: state.branchId.value,
-        },
-        branchId: state.branchId,
-      } as never,
+        { ...parameters, timestampMs },
+        state.branchId,
+      ),
     );
     subsources.push({
       id: "skeletons",
@@ -1319,6 +1386,17 @@ export class CalcadaDataSource implements KvStoreBasedDataSourceProvider {
       },
     );
   }
+}
+
+/** Segments listed as selected or visible, each counted once. */
+function listedSegmentCount({
+  selectedSegments,
+  visibleSegments,
+}: {
+  selectedSegments: Iterable<bigint>;
+  visibleSegments: Iterable<bigint>;
+}) {
+  return new Set([...selectedSegments, ...visibleSegments]).size;
 }
 
 function getGraphLoadedSubsource(layer: SegmentationUserLayer) {
@@ -2597,6 +2675,8 @@ function bindModeInputs(
   return bindings;
 }
 
+const PAST_TIME_MESSAGE =
+  "Not available at a past time: it would use or change the live graph. Clear the time first.";
 const TRACE_IDLE_STATUS = "Press T to start a trace";
 const TRACE_END_CHECKING_STATUS = "Checking around the trace end…";
 // The undo mark of an endpoint written before any graph edit.
@@ -3317,6 +3397,10 @@ class ZettaTraceSession extends RefCounted {
     this.registerDisposer(
       state.active.changed.add(() => {
         if (state.active.value) {
+          if (connection.refusesAtPastTime()) {
+            state.active.value = false;
+            return;
+          }
           this.enter();
         } else {
           this.exit();
@@ -3326,6 +3410,10 @@ class ZettaTraceSession extends RefCounted {
     this.registerDisposer(
       state.aiming.changed.add(() => {
         if (state.aiming.value) {
+          if (connection.refusesAtPastTime()) {
+            state.aiming.value = false;
+            return;
+          }
           this.bindAiming();
           this.showSplitPoints();
         } else {
@@ -3354,6 +3442,11 @@ class ZettaTraceSession extends RefCounted {
       connection.graph.branchId.changed.add(() => {
         void this.followSeedToBranch();
       }),
+    );
+    this.registerDisposer(
+      this.segmentsState.timestamp.changed.add(() =>
+        this.forgetPendingAnswers(),
+      ),
     );
     // Turning the parts of a split on or off shows the change at once, not
     // with the next candidate.
@@ -3402,8 +3495,12 @@ class ZettaTraceSession extends RefCounted {
     for (const signal of state.candidateFilterSignals) {
       this.registerDisposer(signal.changed.add(() => repickOnFilterChange()));
     }
-    // A link can carry a running trace onto main; it is not resumed there.
-    if (state.active.value && this.branchId === MAIN_BRANCH_ID) {
+    // A link can carry a running trace onto main or to a past time; it is not
+    // resumed there: its merges would change the live graph.
+    if (
+      state.active.value &&
+      (this.branchId === MAIN_BRANCH_ID || connection.isAtPastTime)
+    ) {
       state.active.value = false;
     }
     if (state.active.value) this.enter();
@@ -3423,6 +3520,14 @@ class ZettaTraceSession extends RefCounted {
 
   get endPrompt(): TraceEndPromptView | undefined {
     return this.endController.prompt;
+  }
+
+  /** Answers still on their way are about the view before (TM-485). */
+  private forgetPendingAnswers() {
+    ++this.fetchToken;
+    ++this.graphToken;
+    ++this.traceGeneration;
+    this.resetEndCheck();
   }
 
   private resetEndCheck() {
@@ -3531,6 +3636,7 @@ class ZettaTraceSession extends RefCounted {
    * otherwise the sights go up for it.
    */
   start() {
+    if (this.connection.refusesAtPastTime()) return;
     const { segmentSession } = this;
     if (segmentSession.piece === undefined) {
       segmentSession.pick();
@@ -3576,12 +3682,14 @@ class ZettaTraceSession extends RefCounted {
   }
 
   private async segmentRoot(): Promise<bigint | undefined> {
+    const { viewChange } = this.connection;
     try {
       const root = await this.segmentSession.root();
       if (root !== undefined) return root;
     } catch {
       // Reported below, like a segment that is not on this branch.
     }
+    if (!this.connection.isCurrentView(viewChange)) return undefined;
     StatusMessage.showTemporaryMessage(
       SEGMENT_NOT_FOUND_MESSAGE,
       MESSAGE_DURATION_MS,
@@ -3787,9 +3895,8 @@ class ZettaTraceSession extends RefCounted {
     }
     if (!this.state.active.value) return;
     const seedPiece = this.seedPieceId ?? this.current?.selfPieceId;
-    const token = ++this.fetchToken;
-    ++this.traceGeneration;
-    this.resetEndCheck();
+    this.forgetPendingAnswers();
+    const token = this.fetchToken;
     this.current = undefined;
     this.clearAnnotation();
     this.pool = [];
@@ -4387,6 +4494,7 @@ class ZettaTraceSession extends RefCounted {
 
   /** Impossible to tell: an uncertain end goes where the two pieces touch. */
   markAmbiguous() {
+    if (this.connection.refusesAtPastTime()) return;
     const candidate = this.current;
     if (this.busy || candidate === undefined) return;
     this.recordVerdict("ambiguous", "ambiguous mark", () =>
@@ -4413,6 +4521,7 @@ class ZettaTraceSession extends RefCounted {
     onRecorded?: () => void,
   ) {
     if (this.busy || this.current === undefined) return;
+    if (this.connection.refusesAtPastTime()) return;
     const decided = this.current;
     const depth = this.currentDepth;
     const timing = this.clock?.decide();
@@ -4916,6 +5025,7 @@ class ZettaTraceSession extends RefCounted {
         this.state.seedRoot.value = resolved;
       }
     } catch (e) {
+      if (token !== this.fetchToken) return;
       this.setFailure(`Failed to re-resolve the seed: ${e}`);
       return;
     }
@@ -4940,6 +5050,7 @@ class ZettaTraceSession extends RefCounted {
           ? 0n
           : await resolveRoot(this.current.partnerPieceId);
       } catch (e) {
+        if (token !== this.fetchToken) return;
         this.setFailure(`Failed to re-resolve the candidate: ${e}`);
         return;
       }
@@ -5131,7 +5242,10 @@ class ProofreadSegmentSession extends RefCounted {
     this.segment.clear();
   }
 
-  /** The segment's root on the current branch, if it has one there. */
+  /**
+   * The segment's root on the current branch, if it has one there. Nothing
+   * when the time or branch changed before the answer came.
+   */
   async root(): Promise<bigint | undefined> {
     const piece = this.piece;
     if (piece === undefined) return undefined;
@@ -5140,8 +5254,13 @@ class ProofreadSegmentSession extends RefCounted {
         piece,
       );
     if (known !== piece) return known;
-    const { graph } = this.connection;
-    return graph.graphServer.getRoot(piece, 0, graph.branchId.value);
+    const { graph, viewChange } = this.connection;
+    const root = await graph.graphServer.getRoot(
+      piece,
+      0,
+      graph.branchId.value,
+    );
+    return this.connection.isCurrentView(viewChange) ? root : undefined;
   }
 
   private stopPicking() {
@@ -5225,6 +5344,11 @@ class CandidateOverviewSession extends RefCounted {
     this.registerDisposer(
       state.active.changed.add(() => {
         if (state.active.value) {
+          // It scores the live graph, whatever time is shown.
+          if (connection.refusesAtPastTime()) {
+            state.active.value = false;
+            return;
+          }
           // Three things want the piece-view display state, and only one can
           // have it. A running trace is the loudest of them: it reduces the
           // view to a seed and a candidate, and reasserts its role colours
@@ -5322,7 +5446,8 @@ class CandidateOverviewSession extends RefCounted {
     );
     if (
       state.active.value &&
-      connection.graph.branchId.value === MAIN_BRANCH_ID
+      (connection.graph.branchId.value === MAIN_BRANCH_ID ||
+        connection.isAtPastTime)
     ) {
       state.active.value = false;
     }
@@ -5768,6 +5893,11 @@ class GraphConnection extends SegmentationGraphSourceConnection {
   // when it has none. The tab jumps to these.
   debugPieceCenters: Map<bigint, [number, number, number]> | undefined;
 
+  private readonly graphView: GroupGraphView;
+  // How often the branch was changed: unlike the branch itself, it tells
+  // A -> B -> A from no change; unlike `viewChange`, a time change keeps it.
+  private branchChange = 0;
+
   constructor(
     public graph: CalcadaGraphSource,
     private layer: SegmentationUserLayer,
@@ -5818,6 +5948,7 @@ class GraphConnection extends SegmentationGraphSourceConnection {
       }),
     );
     const segmentsState = layer.displayState.segmentationGroupState.value;
+    this.graphView = segmentsState.graphView;
     // Calcada floods equivalences with per-chunk piece→root LUT trailers
     // (millions of entries): opt in to the batched / worker-mirrored table
     // maintenance in EquivalencesHashMap. Datasources that don't set this
@@ -5847,27 +5978,9 @@ class GraphConnection extends SegmentationGraphSourceConnection {
       state: { multicutState, mergeState, findPathState },
     } = this;
 
-    const { timestamp } = segmentsState;
+    // `graphView` listens first, so `viewChange` is already the new one.
     this.registerDisposer(
-      timestamp.changed.add(async () => {
-        const nonLatestRoots = await this.graph.graphServer.filterLatestRoots(
-          [...segmentsState.selectedSegments],
-          timestamp.value,
-          true,
-          this.graph.branchId.value,
-        );
-        segmentsState.selectedSegments.delete(nonLatestRoots);
-        const unsetTimestamp = timestamp.value === undefined;
-        if (unsetTimestamp) {
-          const {
-            focusSegment: { value: focusSegment },
-          } = state.multicutState;
-          if (focusSegment) {
-            segmentsState.visibleSegments.add(focusSegment);
-          }
-        }
-        this.refreshChunkSources();
-      }),
+      segmentsState.timestamp.changed.add(() => this.showChosenTime()),
     );
 
     this.registerDisposer(
@@ -5878,18 +5991,21 @@ class GraphConnection extends SegmentationGraphSourceConnection {
         // exist there is carried back by carryRootsToBranch.
         // refreshChunkSources re-populates equivalences from the new
         // branch's LUT trailers as chunks load.
+        ++this.branchChange;
+        this.graphView.noteViewChange();
         const visible = [...segmentsState.visibleSegments];
         const selected = [...segmentsState.selectedSegments];
         this.withoutSegmentMessages(() => {
           segmentsState.selectedSegments.clear();
           segmentsState.visibleSegments.clear();
         });
-        segmentsState.segmentEquivalences.clear();
+        // After the selection: a tool drops the points of a deselected
+        // segment, which it can only find while the LUT is there.
+        this.refreshChunkSources();
         void this.carryRootsToBranch(visible, selected);
         // Undo entries are branch-scoped operation ids; drop them so a Ctrl+Z
         // after switching branches can't revert an op on the wrong branch.
         this.undoStack.length = 0;
-        this.refreshChunkSources();
       }),
     );
 
@@ -6603,17 +6719,135 @@ void main() {
 
   private graphRenderLayer: SliceViewPanelChunkedGraphLayer | undefined;
 
+  get isAtPastTime() {
+    return !isLiveView(this.graphView.value);
+  }
+
+  /**
+   * Whether a past time is shown, in which case it says why nothing happens.
+   * Edits have no time of their own: one made there would change the LIVE
+   * graph. Ask right before each request that edits it (TM-485).
+   */
+  refusesAtPastTime() {
+    if (!this.isAtPastTime) return false;
+    StatusMessage.showTemporaryMessage(PAST_TIME_MESSAGE, 5000);
+    return true;
+  }
+
+  /** `refusesAtPastTime` for edits that report a failure themselves. */
+  assertLive() {
+    if (this.isAtPastTime) throw new Error(PAST_TIME_MESSAGE);
+  }
+
+  /** Changes with the time or branch on screen; see `isCurrentView`. */
+  get viewChange() {
+    return this.graphView.value.viewChange;
+  }
+
+  /**
+   * Whether the time and branch on screen are still those of `viewChange`,
+   * taken before a request: if not, its answer is about another view. A view
+   * left and come back to does not count as the same one.
+   */
+  isCurrentView(viewChange: number) {
+    return !this.wasDisposed && viewChange === this.viewChange;
+  }
+
+  /**
+   * Shows the time just chosen. The chunks are refreshed without waiting for
+   * any request, so old roots never mix with new chunks.
+   */
+  private showChosenTime() {
+    if (this.isAtPastTime) {
+      // First: a trace that ends puts the segments it hid back on the lists.
+      const { zettaTraceState, overviewState } = this.state;
+      zettaTraceState.aiming.value = false;
+      zettaTraceState.active.value = false;
+      overviewState.active.value = false;
+      // Before the LUT is cleared, as on a branch change.
+      this.deselectForPastTime();
+      this.refreshChunkSources();
+      return;
+    }
+    this.refreshChunkSources();
+    const selected = [...this.segmentsState.selectedSegments];
+    const focusSegment = this.state.multicutState.focusSegment.value;
+    if (focusSegment) {
+      this.segmentsState.visibleSegments.add(focusSegment);
+    }
+    void this.deselectRetiredRoots(selected);
+  }
+
+  /**
+   * Roots of one time cannot be matched to another: the server only tells
+   * which roots are current now, which is wrong for any past time.
+   */
+  private deselectForPastTime() {
+    const { segmentsState } = this;
+    const count = listedSegmentCount(segmentsState);
+    if (count === 0) return;
+    this.withoutSegmentMessages(() => {
+      segmentsState.selectedSegments.clear();
+      segmentsState.visibleSegments.clear();
+    });
+    StatusMessage.showTemporaryMessage(
+      `${count} segment(s) were deselected: they can't be matched to another time.`,
+      6000,
+    );
+  }
+
+  /** Back on live data: takes the roots that are no longer current away. */
+  private async deselectRetiredRoots(selected: bigint[]) {
+    if (selected.length === 0) return;
+    const { viewChange } = this;
+    try {
+      const retired = await this.graph.graphServer.filterLatestRoots(
+        selected,
+        0,
+        true,
+        this.graph.branchId.value,
+      );
+      if (!this.isCurrentView(viewChange)) return;
+      this.segmentsState.selectedSegments.delete(retired);
+    } catch (e) {
+      if (!this.isCurrentView(viewChange)) return;
+      StatusMessage.showTemporaryMessage(
+        `Could not check which selected segments are current: ${errorMessage(e)}`,
+        8000,
+      );
+    }
+  }
+
+  /**
+   * Starts an empty LUT and reads the chunks, which fill it, again. Keep this
+   * order: the new revision makes this thread drop older pairs, its message
+   * makes the worker do the same and clear its LUT, and only then do new
+   * requests start (TM-485).
+   */
   refreshChunkSources() {
-    const segmentsState = this.layer.displayState.segmentationGroupState.value;
-    this.chunkSource.timestampMs = segmentsState.timestamp.value ?? 0;
     this.chunkSource.branchId = this.graph.branchId.value;
-    this.chunkSource.generation += 1;
+    startNextChunkRefresh();
+    this.graphView.noteLutReset();
+    this.graphRenderLayer?.sendLutView();
     // Wipe equivalences from prior LUT trailers or unions persist across a time/branch switch.
-    segmentsState.segmentEquivalences.clear();
-    for (const renderLayer of this.layer.renderLayers) {
-      if (renderLayer instanceof SliceViewRenderLayer) {
-        // transform.changed is read-only on the interface; cast to reach the underlying NullarySignal.
-        (renderLayer.transform.changed as unknown as NullarySignal).dispatch();
+    this.segmentsState.segmentEquivalences.clear();
+    this.requestGroupChunksAgain();
+  }
+
+  /**
+   * Makes every layer of the group read its sources again. A linked layer may
+   * have a data source of its own, but shows this group's graph view.
+   */
+  private requestGroupChunksAgain() {
+    const { linkedLayers } = this.layer.displayState.linkedSegmentationGroup;
+    for (const layer of [this.layer, ...linkedLayers]) {
+      for (const renderLayer of layer.renderLayers) {
+        if (renderLayer instanceof SliceViewRenderLayer) {
+          // transform.changed is read-only on the interface; cast to reach the underlying NullarySignal.
+          (
+            renderLayer.transform.changed as unknown as NullarySignal
+          ).dispatch();
+        }
       }
     }
   }
@@ -6763,12 +6997,31 @@ void main() {
       }
     }
     if (toResolve.length === 0) return;
+    const { branchChange } = this;
+    const { lutRevision } = this.graphView.value;
+    const isStale = () =>
+      this.wasDisposed || lutRevision !== this.graphView.value.lutRevision;
+    // Without a root for the view now shown, a piece that is still selected
+    // would stay a bare piece. Piece ids mean nothing on another branch.
+    const resolveAgain = () => {
+      if (this.wasDisposed || branchChange !== this.branchChange) return;
+      this.selectedSegmentsChanged(
+        toResolve
+          .map(({ original }) => original)
+          .filter((piece) => segmentsState.selectedSegments.has(piece)),
+        true,
+      );
+    };
     this.graph
       .getRoots(
         toResolve.map((entry) => entry.queryId),
         segmentsState.timestamp.value,
       )
       .then((rootIds) => {
+        if (isStale()) {
+          resolveAgain();
+          return;
+        }
         // The batch contract is positional: one root per posted id, in
         // order, 0 for unknowns. A shorter/longer response would shift every
         // entry after the first gap and silently assign wrong roots — bail
@@ -6782,6 +7035,8 @@ void main() {
           const rootId = rootIds[i];
           // 0 = unknown id (e.g. wrong layer byte); leave the segment as-is.
           if (rootId === undefined || rootId === 0n) return;
+          // Deselected while its root was looked up: it must not come back.
+          if (!segmentsState.selectedSegments.has(entry.original)) return;
           this.replaceSelectedWithRoot(entry.original, rootId);
           if (entry.linkPiece) {
             segmentsState.segmentEquivalences.link(rootId, entry.original);
@@ -6789,6 +7044,10 @@ void main() {
         });
       })
       .catch((error) => {
+        if (isStale()) {
+          resolveAgain();
+          return;
+        }
         StatusMessage.showTemporaryMessage(
           `Failed to resolve roots for ${toResolve.length} segment(s): ${error}`,
           5000,
@@ -6860,21 +7119,36 @@ void main() {
     if (this.splitModeActive) return;
     this.splitModeActive = true;
     const generation = ++this.splitModeGeneration;
+    const { segmentsState, viewChange } = this;
     try {
-      const segmentsState =
-        this.layer.displayState.segmentationGroupState.value;
-      const pieces = await this.graph.graphServer.getLeaves(
-        focusSegment,
-        segmentsState.timestamp.value ?? 0,
-        this.graph.branchId.value,
-      );
-      if (this.splitModeGeneration !== generation) return;
+      let lutRevision: number;
+      let pieces: bigint[];
+      do {
+        ({ lutRevision } = this.graphView.value);
+        pieces = await this.graph.graphServer.getLeaves(
+          focusSegment,
+          segmentsState.timestamp.value ?? 0,
+          this.graph.branchId.value,
+        );
+        if (this.splitModeGeneration !== generation) return;
+        if (!this.isCurrentView(viewChange)) {
+          this.exitSplitMode();
+          return;
+        }
+        // Only the LUT was refreshed: the pieces may have changed with it.
+      } while (lutRevision !== this.graphView.value.lutRevision);
       for (const piece of pieces) {
         segmentsState.segmentEquivalences.link(focusSegment, piece);
       }
       segmentsState.segmentEquivalences.changed.dispatch();
     } catch (e) {
       console.warn("[calcada] failed to fetch pieces for split mode:", e);
+      if (
+        this.splitModeGeneration === generation &&
+        !this.isCurrentView(viewChange)
+      ) {
+        this.exitSplitMode();
+      }
     }
   }
 
@@ -6991,12 +7265,8 @@ void main() {
    * materialized view that lags the write this is reacting to.
    */
   refetchChunkPixels() {
-    this.chunkSource.generation += 1;
-    for (const renderLayer of this.layer.renderLayers) {
-      if (renderLayer instanceof SliceViewRenderLayer) {
-        (renderLayer.transform.changed as unknown as NullarySignal).dispatch();
-      }
-    }
+    startNextChunkRefresh();
+    this.requestGroupChunksAgain();
   }
 
   // Undo stack of recent operations (calcada-only). Ctrl+Z pops the newest and
@@ -7070,6 +7340,8 @@ void main() {
   }
 
   private async undoOnce(startedAt: number): Promise<UndoableEdit | undefined> {
+    // When the undo's turn comes, and before its edit leaves the stack.
+    if (this.refusesAtPastTime()) return undefined;
     const entry = this.undoStack.pop();
     if (entry === undefined) {
       StatusMessage.showTemporaryMessage("Nothing to undo", 2500);
@@ -7148,10 +7420,11 @@ void main() {
     ];
     if (named.length === 0) return;
 
+    const { viewChange } = this;
     const latest = await this.latestRoots(named);
     // An old server without the endpoint, or a failed read: the link opens as
     // it always did.
-    if (latest === undefined) return;
+    if (latest === undefined || !this.isCurrentView(viewChange)) return;
 
     let followed = 0;
     let dropped = 0;
@@ -7188,19 +7461,11 @@ void main() {
   private async latestRoots(
     roots: readonly bigint[],
   ): Promise<Map<bigint, bigint[]> | undefined> {
-    const latest = new Map<bigint, bigint[]>();
     try {
-      for (let i = 0; i < roots.length; i += LATEST_ROOTS_BATCH) {
-        const batch = await this.graph.graphServer.fetchLatestRoots(
-          roots.slice(i, i + LATEST_ROOTS_BATCH),
-          this.graph.branchId.value,
-        );
-        for (const [root, successors] of batch) latest.set(root, successors);
-      }
+      return await this.graph.latestRoots(roots, this.graph.branchId.value);
     } catch {
       return undefined;
     }
-    return latest;
   }
 
   /**
@@ -7212,16 +7477,25 @@ void main() {
    * dropping everything loses their place: a trace kept its sphere and lost its
    * segment. So each root is looked up on the new branch and brought back as
    * whatever it is there, and only what does not exist is left behind.
+   *
+   * Not at a past time: the server only knows what roots are now (TM-485).
    */
   private async carryRootsToBranch(
     visible: readonly bigint[],
     selected: readonly bigint[],
   ) {
-    const branchId = this.graph.branchId.value;
     const named = [...new Set([...visible, ...selected])];
     if (named.length === 0) return;
+    if (this.isAtPastTime) {
+      StatusMessage.showTemporaryMessage(
+        "Segments were deselected: they can't be carried to another branch at a past time.",
+        6000,
+      );
+      return;
+    }
+    const { viewChange } = this;
     const latest = await this.latestRoots(named);
-    if (latest === undefined || this.graph.branchId.value !== branchId) return;
+    if (latest === undefined || !this.isCurrentView(viewChange)) return;
     const segmentsState = this.layer.displayState.segmentationGroupState.value;
     let dropped = 0;
     this.withoutSegmentMessages(() => {
@@ -7507,6 +7781,7 @@ void main() {
   }
 
   async submitMulticut(annotationToNanometers: Float64Array): Promise<boolean> {
+    if (this.refusesAtPastTime()) return false;
     const {
       state: { multicutState },
     } = this;
@@ -7600,6 +7875,8 @@ void main() {
         const oldRootA = submission.sink.rootId;
         const oldRootB = submission.source!.rootId;
 
+        // Here, not once: a retry can come after a time was chosen.
+        this.assertLive();
         const {
           root: newRoot,
           pieces: mergedPieces,
@@ -8735,15 +9012,30 @@ export class CalcadaGraphSource extends SegmentationGraphSource {
     this.branchId.changed.add(() => this.triggerLabeledTimestampRefresh());
   }
 
+  /** What each root is now on the branch, however many roots there are. */
+  async latestRoots(
+    roots: readonly bigint[],
+    branchId: number,
+  ): Promise<Map<bigint, bigint[]>> {
+    const latest = new Map<bigint, bigint[]>();
+    for (let i = 0; i < roots.length; i += LATEST_ROOTS_BATCH) {
+      const batch = await this.graphServer.fetchLatestRoots(
+        roots.slice(i, i + LATEST_ROOTS_BATCH),
+        branchId,
+      );
+      for (const [root, successors] of batch) latest.set(root, successors);
+    }
+    return latest;
+  }
+
   /**
    * Where each piece of a segment is, read from its mesh manifest — the same
    * request the mesh layer makes, so it is usually answered from cache.
    */
   async fetchSegmentSkeleton(rootId: bigint): Promise<SegmentSkeleton> {
     const { fetchOkImpl, baseUrl } = this.meshingHttpSource;
-    const branchId = this.branchId.value;
-    const query = branchId > 0 ? `?branch_id=${branchId}` : "";
-    const response = await fetchOkImpl(`${baseUrl}/skeleton/${rootId}${query}`);
+    const path = buildSkeletonPath(rootId, this.branchId.value);
+    const response = await fetchOkImpl(baseUrl + path);
     return decodeSegmentSkeleton(await response.arrayBuffer());
   }
 
@@ -9166,9 +9458,21 @@ interface AttachmentState {
   source?: NestedStateManager<TransformedChunkedGraphSource>;
 }
 
+class ChunkedGraphLayerSharedObject extends SegmentationLayerSharedObject {
+  /** The group whose LUT this layer fills, for as long as the layer exists. */
+  readonly group: SegmentationGroupState;
+
+  constructor(
+    ...args: ConstructorParameters<typeof SegmentationLayerSharedObject>
+  ) {
+    super(...args);
+    this.group = this.displayState.segmentationGroupState.value;
+  }
+}
+
 class SliceViewPanelChunkedGraphLayer extends SliceViewPanelRenderLayer {
   layerChunkProgressInfo = new LayerChunkProgressInfo();
-  sharedObject: SegmentationLayerSharedObject;
+  sharedObject: ChunkedGraphLayerSharedObject;
   readonly chunkTransform: WatchableValueInterface<
     ValueOrError<ChunkTransformParameters>
   >;
@@ -9182,7 +9486,7 @@ class SliceViewPanelChunkedGraphLayer extends SliceViewPanelRenderLayer {
     public displayState: ChunkedGraphLayerDisplayState,
     public localPosition: WatchableValueInterface<Float32Array>,
     nBitsForLayerId: number,
-    branchId: WatchableValueInterface<number>,
+    private readonly branchId: WatchableValueInterface<number>,
   ) {
     super();
     this.leafRequestsActive = this.registerDisposer(
@@ -9201,7 +9505,7 @@ class SliceViewPanelChunkedGraphLayer extends SliceViewPanelRenderLayer {
       (this.sharedObject =
       this.backend =
         this.registerDisposer(
-          new SegmentationLayerSharedObject(
+          new ChunkedGraphLayerSharedObject(
             chunkManager,
             displayState,
             this.layerChunkProgressInfo,
@@ -9220,12 +9524,10 @@ class SliceViewPanelChunkedGraphLayer extends SliceViewPanelRenderLayer {
       nBitsForLayerId: this.registerDisposer(
         SharedWatchableValue.make(chunkManager.rpc!, nBitsForLayerId),
       ).rpcId,
-      // Shared with backend so the chunked-graph layer can identify its
-      // own chunks: CalcadaVolumeChunkSource.download filters layers by
-      // matching branchId before applying a chunk's piece→root LUT.
-      branchId: this.registerDisposer(
-        SharedWatchableValue.makeFromExisting(chunkManager.rpc!, branchId),
-      ).rpcId,
+      // Lets the worker tell which LUTs are this layer's. Sent with each
+      // change as one message (sendLutView), never as separate values: between
+      // two of them the worker would accept pairs of neither view.
+      lutView: this.lutView,
     });
     this.registerDisposer(sharedObject.visibility.add(this.visibility));
 
@@ -9234,6 +9536,20 @@ class SliceViewPanelChunkedGraphLayer extends SliceViewPanelRenderLayer {
         this.showOrHideMessage(this.leafRequestsActive.value);
       }),
     );
+  }
+
+  private get lutView(): LutView {
+    const { timestamp, lutRevision } = this.sharedObject.group.graphView.value;
+    return { timestamp, lutRevision, branchId: this.branchId.value };
+  }
+
+  /** Tells the worker to start an empty LUT for the group's current view. */
+  sendLutView() {
+    const { rpc, rpcId } = this.sharedObject;
+    rpc!.invoke(CALCADA_LUT_VIEW_RPC_ID, {
+      layer: rpcId,
+      lutView: this.lutView,
+    });
   }
 
   attach(attachment: VisibleLayerInfo<LayerView, AttachmentState>) {
@@ -9591,6 +9907,7 @@ function branchLayerControl(): LayerControlFactory<SegmentationUserLayer> {
         mountComponent(controlElement, CalcadaBranchPicker, {
           graph: calcadaGraph,
           branchId,
+          timestamp: segmentationGroupState.timestamp,
         }),
       );
 
@@ -9614,7 +9931,7 @@ registerLayerControl(SegmentationUserLayer, branchControl);
 // the value they WANT into intermediateTimestamp; the guard below either
 // commits it to segmentsState.timestamp (after confirming the segment clear)
 // or snaps it back when the timestamp is locked.
-function makeGuardedTimestampState(
+export function makeGuardedTimestampState(
   layer: SegmentationUserLayer,
   context: RefCounted,
 ) {
@@ -9634,7 +9951,7 @@ function makeGuardedTimestampState(
   const intermediateTimestamp = new WatchableValue<number | undefined>(
     timestamp.value,
   );
-  intermediateTimestamp.changed.add(async () => {
+  intermediateTimestamp.changed.add(() => {
     if (intermediateTimestamp.value === timestamp.value) {
       return;
     }
@@ -9656,17 +9973,11 @@ function makeGuardedTimestampState(
       );
       // if we have a lock while the timestamp is unset, it is a tool-based lock (this check can be improved)
       if (canSetTimestamp && (!selfLock || timestamp.value !== undefined)) {
-        const nonLatestRoots = await graph.graphServer.filterLatestRoots(
-          [...segmentationGroupState.selectedSegments],
-          timestamp.value,
-          true,
-          graph.branchId.value,
-        );
+        // The graph connection clears them all along with the change.
+        const count = listedSegmentCount(segmentationGroupState);
         if (
-          !nonLatestRoots.length ||
-          confirm(
-            `Changing calcada time will clear ${nonLatestRoots.length} segment(s).`,
-          )
+          count === 0 ||
+          confirm(`Changing calcada time will clear ${count} segment(s).`)
         ) {
           timestamp.value = intermediateTimestamp.value;
           // is this where it is done
@@ -11186,6 +11497,7 @@ class PieceSplitTool extends LayerTool<SegmentationUserLayer> {
           z: p.voxel[2],
           origin: p.origin,
         });
+        graphConnection.assertLive();
         const { roots, components, operationId, splitPieces, cutLinesNm } =
           await graphConnection.graph.graphServer.generalSplit(
             [
@@ -11347,6 +11659,7 @@ class PieceSplitTool extends LayerTool<SegmentationUserLayer> {
       const branchId = graphConnection.graph.branchId.value;
       const focus = currentFocusRoot();
       try {
+        graphConnection.assertLive();
         const { roots, components, operationId, splitPieces } =
           await graphConnection.graph.graphServer.generalSplit(
             points,
@@ -11437,6 +11750,7 @@ class PieceSplitTool extends LayerTool<SegmentationUserLayer> {
       const startedAt = Date.now();
       const { sources, sinks, branchId, rootId } = carved;
       try {
+        graphConnection.assertLive();
         const { roots, components, operationId, cutLinesNm } =
           await graphConnection.graph.graphServer.splitByPieces(
             sources,
@@ -11731,11 +12045,20 @@ const pendingDispatch = new Set<SharedDisjointUint64Sets>();
 let dispatchScheduled = false;
 
 registerRPC(CALCADA_BULK_LINK_RPC_ID, function (x) {
-  const obj = this.get(x.id) as SharedDisjointUint64Sets;
+  const layer = this.get(x.layer) as ChunkedGraphLayerSharedObject | undefined;
+  // The layer was removed, or its LUT was cleared after the worker sent this.
+  if (layer === undefined) return;
+  const { graphView, segmentEquivalences: obj } = layer.group;
+  if (graphView.value.lutRevision !== x.lutRevision) return;
   const buf = new BigUint64Array(x.pairs);
   let linked = 0;
   for (let i = 0; i < buf.length; i += 2) {
-    if (obj.disjointSets.link(buf[i], buf[i + 1])) {
+    const root = buf[i];
+    const piece = buf[i + 1];
+    // Set by an edit while this was on its way (an edit does not change the
+    // LUT revision): linking the old root too would join separate segments.
+    if (obj.disjointSets.has(piece)) continue;
+    if (obj.disjointSets.link(root, piece)) {
       linked++;
     }
   }

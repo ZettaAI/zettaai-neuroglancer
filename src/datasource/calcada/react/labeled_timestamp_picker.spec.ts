@@ -150,13 +150,62 @@ describe("CalcadaLabeledTimestampPicker", () => {
     expect(triggerLabel()?.textContent).toBe("After review (admins)");
   });
 
-  it("falls back to '— live —' once a snapped-back timestamp no longer matches a label", () => {
+  it("shows '— past time —' for a time that matches no label", () => {
     const harness = makeHarness();
     mount(harness);
     act(() => {
       harness.intermediateTimestamp.value = 4242;
     });
+    expect(triggerLabel()?.textContent).toBe("— past time —");
+  });
+
+  it("returns to '— live —' once the time is cleared, and offers no past time then", () => {
+    const harness = makeHarness();
+    mount(harness);
+    act(() => {
+      harness.intermediateTimestamp.value = 4242;
+    });
+    openPanel();
+    expect(optionElements().map((el) => el.textContent)).toEqual([
+      "— live —",
+      "— past time —",
+      "Before merge",
+      "After review (admins)",
+    ]);
+    act(() => {
+      harness.intermediateTimestamp.value = undefined;
+    });
     expect(triggerLabel()?.textContent).toBe("— live —");
+    expect(optionElements().map((el) => el.textContent)).not.toContain(
+      "— past time —",
+    );
+  });
+
+  it("keeps the time when '— past time —' itself is picked", () => {
+    const harness = makeHarness();
+    mount(harness);
+    act(() => {
+      harness.intermediateTimestamp.value = 4242;
+    });
+    openPanel();
+    const option = optionElements().find(
+      (el) => el.textContent === "— past time —",
+    );
+    act(() => option!.click());
+    expect(harness.intermediateTimestamp.value).toBe(4242);
+    expect(triggerLabel()?.textContent).toBe("— past time —");
+  });
+
+  it("shows the label of the time in view once the labels are loaded", () => {
+    const harness = makeHarness();
+    harness.labeledTimestamps.value = [];
+    harness.intermediateTimestamp.value = 1000;
+    mount(harness);
+    expect(triggerLabel()?.textContent).toBe("— past time —");
+    act(() => {
+      harness.labeledTimestamps.value = [...LABELS];
+    });
+    expect(triggerLabel()?.textContent).toBe("Before merge");
   });
 
   it("refreshes labeled timestamps when the panel opens", () => {

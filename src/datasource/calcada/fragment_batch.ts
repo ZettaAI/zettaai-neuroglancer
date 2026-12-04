@@ -11,6 +11,8 @@
  *   dracoLength + manifestLength payload bytes (absent when status=1)
  */
 
+import { HttpError } from "#src/util/http_request.js";
+
 const RECORD_HEADER_BYTES = 12;
 
 export interface FragmentRecord {
@@ -78,6 +80,16 @@ export const FRAGMENT_BATCH_MIN_SPLIT = 500;
 export const FRAGMENT_BATCH_MAX_ATTEMPTS = 4;
 export const FRAGMENT_BATCH_RETRY_BASE_MS = 500;
 
+function isTerminalStatus(status: number | undefined): boolean {
+  return (
+    status !== undefined &&
+    status >= 400 &&
+    status < 500 &&
+    status !== 408 &&
+    status !== 429
+  );
+}
+
 export interface Fragment {
   draco: Uint8Array;
   manifest: Uint8Array;
@@ -110,7 +122,8 @@ interface PendingEntry {
  *
  * A POST that fails or whose stream ends early is retried with backoff for
  * the entries it had not settled yet, up to FRAGMENT_BATCH_MAX_ATTEMPTS POSTs
- * per entry; then those entries reject. A piece the server has no mesh for
+ * per entry; then those entries reject. A 4xx other than 408 and 429 rejects
+ * them at once. A piece the server has no mesh for
  * resolves to undefined, and each POST with such pieces logs one warning.
  *
  * `sortPool` (default: none), if given, reorders the pool by piece id right
@@ -237,12 +250,14 @@ export class FragmentBatchReader {
     }
     let settledCount = 0;
     let unavailable = 0;
+    let status: number | undefined;
     try {
       const response = await this.fetchBatch(
         batch.map((entry) => entry.pieceId),
         controller.signal,
       );
       if (!response.ok) {
+        status = response.status;
         throw new Error(
           `calcada batch mesh fragment request failed with status ${response.status}`,
         );
@@ -263,7 +278,12 @@ export class FragmentBatchReader {
         );
       }
     } catch (error) {
-      this.retryRemaining(batch.slice(settledCount), error);
+      if (error instanceof HttpError) status = error.status;
+      this.retryRemaining(
+        batch.slice(settledCount),
+        error,
+        isTerminalStatus(status),
+      );
     } finally {
       for (const entry of batch) entry.notifyAbort = undefined;
       if (unavailable > 0) {
@@ -276,12 +296,16 @@ export class FragmentBatchReader {
 
   // Entries a failed POST did not settle go back to the front of the pool
   // after a backoff, unless they used up their attempts.
-  private retryRemaining(remaining: PendingEntry[], error: unknown) {
+  private retryRemaining(
+    remaining: PendingEntry[],
+    error: unknown,
+    terminal: boolean,
+  ) {
     const retry: PendingEntry[] = [];
     for (const entry of remaining) {
       if (entry.aborted) {
         entry.reject(new DOMException("aborted", "AbortError"));
-      } else if (entry.attempts >= FRAGMENT_BATCH_MAX_ATTEMPTS) {
+      } else if (terminal || entry.attempts >= FRAGMENT_BATCH_MAX_ATTEMPTS) {
         entry.reject(error);
       } else {
         retry.push(entry);

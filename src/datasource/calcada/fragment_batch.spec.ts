@@ -8,6 +8,7 @@ import {
   FragmentRecordParser,
 } from "#src/datasource/calcada/fragment_batch.js";
 import { FragmentSpatialIndex } from "#src/datasource/calcada/fragment_spatial.js";
+import { HttpError } from "#src/util/http_request.js";
 
 function tick() {
   return new Promise((resolve) => setTimeout(resolve, 1));
@@ -152,6 +153,49 @@ describe("FragmentBatchReader", () => {
     await expect(
       reader.read("piece-a", new AbortController().signal),
     ).rejects.toThrow(/status 503/);
+    expect(fetchBatch).toHaveBeenCalledTimes(FRAGMENT_BATCH_MAX_ATTEMPTS);
+  });
+
+  it.each([400, 403, 404, 405])(
+    "rejects a %i response without retrying",
+    async (status) => {
+      const fetchBatch = vi.fn(async () => new Response(null, { status }));
+      const reader = new FragmentBatchReader(fetchBatch, undefined, 1);
+      await expect(
+        reader.read("piece-a", new AbortController().signal),
+      ).rejects.toThrow(new RegExp(`status ${status}`));
+      expect(fetchBatch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("rejects an HttpError 404 thrown by the fetch without retrying", async () => {
+    const fetchBatch = vi.fn(async () => {
+      throw new HttpError("/fragments_batch", 404, "Not Found");
+    });
+    const reader = new FragmentBatchReader(fetchBatch, undefined, 1);
+    await expect(
+      reader.read("piece-a", new AbortController().signal),
+    ).rejects.toBeInstanceOf(HttpError);
+    expect(fetchBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([408, 429, 500])("retries a %i response", async (status) => {
+    const fetchBatch = vi.fn(async () => new Response(null, { status }));
+    const reader = new FragmentBatchReader(fetchBatch, undefined, 1);
+    await expect(
+      reader.read("piece-a", new AbortController().signal),
+    ).rejects.toThrow(new RegExp(`status ${status}`));
+    expect(fetchBatch).toHaveBeenCalledTimes(FRAGMENT_BATCH_MAX_ATTEMPTS);
+  });
+
+  it("retries an HttpError 503 thrown by the fetch", async () => {
+    const fetchBatch = vi.fn(async () => {
+      throw new HttpError("/fragments_batch", 503, "Service Unavailable");
+    });
+    const reader = new FragmentBatchReader(fetchBatch, undefined, 1);
+    await expect(
+      reader.read("piece-a", new AbortController().signal),
+    ).rejects.toBeInstanceOf(HttpError);
     expect(fetchBatch).toHaveBeenCalledTimes(FRAGMENT_BATCH_MAX_ATTEMPTS);
   });
 

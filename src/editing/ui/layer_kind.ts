@@ -55,6 +55,21 @@ const BLOCKED_SCHEME_MATCHERS: ReadonlyArray<
 ];
 
 /**
+ * Whether the layer shows a past time or reads through `|versioned:`. Unlike
+ * `blockedSchemeOf`, another blocked scheme does not hide it (TM-485).
+ */
+export function readsVersionedData(
+  managed: ManagedUserLayer | undefined,
+): boolean {
+  const userLayer = managed?.layer;
+  if (userLayer == null) return false;
+  return (
+    userLayer.versionTime?.value !== undefined ||
+    userLayer.dataSources.some(({ spec }) => isVersionedUrl(spec?.url ?? ""))
+  );
+}
+
+/**
  * Returns the blocked data source scheme backing `managed`, if any. Reads
  * the data source spec URLs, which are available synchronously (no need to
  * wait for the sources to load).

@@ -37,14 +37,16 @@ Time control
 Any precomputed layer (image, segmentation, annotation) in a ``gs://`` or
 ``s3://`` bucket shows a :guilabel:`Version history` block in its
 :guilabel:`Source` tab, right under its URL, with a :guilabel:`Time` picker
-and a list of the layer's saved versions (the same picker as the
-Calcada/graphene time control):
+(the same picker as the Calcada/graphene time control). The layer's files
+are never listed up front: only the versions of its ``info`` file, to find
+when the layer first had data and whether the bucket allows listing
+versions. A large layer can hold millions of file versions.
 
 - Picking a time sets the layer's own ``versionTime`` (saved in the layer
   state and share links, e.g. ``"versionTime": "2026-11-10T12:00:00Z"``).
-  The data source URL does not change and the data source is not loaded
-  again: the layer only requests its chunks again, read through the adapter
-  at that time. The layer shows the bucket as it was then (read-only).
+  The data source URL does not change and the data source is usually not
+  loaded again (see below): the layer only requests its chunks again, read
+  through the adapter at that time. The layer shows the bucket as it was then (read-only).
 - Clearing the time returns the layer to current data; it can be edited
   again.
 
@@ -52,13 +54,22 @@ The time is per layer, also when several layers show the same data source.
 Image and segmentation volumes, segmentation meshes and skeletons, and
 annotations (by id, relationships and spatial index) are all read at the
 layer's time; each time is cached separately, so versions are never mixed
-and returning to a version already viewed reuses its cached chunks. The
-layer's ``info`` files (scales, bounds, segment properties) are read once,
-from the current data.
+and returning to a version already viewed reuses its cached chunks.
+
+The layer's ``info`` (scales, bounds) and those of its meshes, skeletons and
+segment properties are also the ones of the chosen time. For each chosen time
+the layer reads them at that time and compares them with the current ones:
+when they are the same (the usual case), the loaded data source stays and only
+its chunks are read again. When one differs or they cannot be compared, the
+data source is loaded again with everything read at that time. The same is
+done without comparing for a time after the page was opened (or shortly
+before), since the metadata may have changed after the page loaded it, and for
+other formats read through ``|versioned:``. The URL and the layer state stay
+the same.
 
 A URL that contains ``|versioned:`` itself (written by hand) works as well:
-its timestamp applies to the whole data source, including its ``info``. A
-relative path that leaves the layer directory (``../…``) needs
+its timestamp applies to the whole data source, including its ``info``, and is
+never replaced by the layer's time. A relative path that leaves the layer directory (``../…``) needs
 ``|versioned:`` placed higher up, for example right after the bucket:
 ``gs://bucket/|versioned:@{TIMESTAMP}/path/to/layer/|neuroglancer-precomputed:``.
 
@@ -98,9 +109,9 @@ Caveats
 - A time in the middle of a long write shows a mix of old and new files.
 - Lifecycle rules that delete noncurrent versions make older times unavailable.
 - Listing (URL completion) shows current file names.
-- A layer viewed at a past time uses the current ``info`` files: if the
-  layer's structure itself changed since (scales added, bounds changed), the
-  past chunks are shown with the current structure.
+- With a server in the URL (e.g. ``s3+https://``), a layer that has to be
+  loaded again at a time cannot use metadata paths that leave its directory
+  (``../…``) and shows an error.
 - After switching versions, the layer is briefly empty where chunks of the
   new version are still loading.
 - S3 records modification times with 1 second precision. A version counts as
