@@ -24,7 +24,9 @@ export interface FragmentSphere {
 }
 
 const UNKNOWN_SCORE = Number.MAX_SAFE_INTEGER / 2;
+export const SMALL_PIECE_VOXELS = 500;
 const OUT_OF_VIEW_OFFSET = Number.MAX_SAFE_INTEGER;
+const SMALL_PIECE_BIAS = 0.5;
 
 export type Resolution = readonly [number, number, number];
 
@@ -44,6 +46,11 @@ function normalizeResolution(resolution: Resolution | undefined): Resolution {
 }
 
 type Category = "in" | "unknown" | "out";
+
+function categoryRank(score: number): number {
+  if (score < UNKNOWN_SCORE) return 0;
+  return score === UNKNOWN_SCORE ? 1 : 2;
+}
 
 // Piece centers/radii are stored in nm (see FragmentSphere); focusModel and
 // clippingPlanes are in the mesh's MODEL space, which is voxels at the
@@ -165,6 +172,7 @@ function classify(
  */
 export class FragmentSpatialIndex {
   private spheres = new Map<string, FragmentSphere>();
+  private smallFragments = new Set<string>();
   private hint: FragmentSpatialHint | null = null;
   private resolution: Resolution;
   private scoreCache: Map<string, number> | null = null;
@@ -184,7 +192,18 @@ export class FragmentSpatialIndex {
     fragments: string[],
     centers: number[] | undefined,
     radii: number[] | undefined,
+    voxelCounts?: number[],
   ): void {
+    if (Array.isArray(voxelCounts) && voxelCounts.length === fragments.length) {
+      for (let i = 0; i < fragments.length; ++i) {
+        const count = Number(voxelCounts[i]);
+        if (count > 0 && count < SMALL_PIECE_VOXELS) {
+          this.smallFragments.add(fragments[i]);
+        } else {
+          this.smallFragments.delete(fragments[i]);
+        }
+      }
+    }
     if (!Array.isArray(centers) || !Array.isArray(radii)) return;
     if (
       centers.length !== 3 * fragments.length ||
@@ -215,6 +234,10 @@ export class FragmentSpatialIndex {
     return true;
   }
 
+  loadRound(fragmentId: string): number {
+    return this.smallFragments.has(fragmentId) ? 1 : 0;
+  }
+
   score(fragmentId: string): number {
     this.ensureCache();
     return this.scoreCache!.get(fragmentId) ?? this.fill(fragmentId).score;
@@ -222,11 +245,18 @@ export class FragmentSpatialIndex {
 
   priorityBias(fragmentId: string): number {
     this.ensureCache();
-    return this.biasCache!.get(fragmentId) ?? this.fill(fragmentId).bias;
+    const bias = this.biasCache!.get(fragmentId) ?? this.fill(fragmentId).bias;
+    return bias - SMALL_PIECE_BIAS * this.loadRound(fragmentId);
   }
 
   compare(a: string, b: string): number {
-    return this.score(a) - this.score(b);
+    const scoreA = this.score(a);
+    const scoreB = this.score(b);
+    return (
+      categoryRank(scoreA) - categoryRank(scoreB) ||
+      this.loadRound(a) - this.loadRound(b) ||
+      scoreA - scoreB
+    );
   }
 
   private invalidate() {
@@ -296,11 +326,11 @@ export class FragmentSpatialIndex {
   private biasFor(result: { category: Category; distance: number }): number {
     switch (result.category) {
       case "in":
-        return -0.5 * Math.min(Math.max(result.distance / this.dMax, 0), 1);
+        return -0.45 * Math.min(Math.max(result.distance / this.dMax, 0), 1);
       case "unknown":
-        return -0.75;
-      case "out":
         return -1;
+      case "out":
+        return -2;
     }
   }
 }
